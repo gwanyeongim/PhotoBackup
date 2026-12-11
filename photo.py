@@ -1,0 +1,694 @@
+"""아이폰 사진 정리기: 월별 썸네일, 위치별 그룹, 그룹명 = 백업 폴더명.
+
+폴더 구조 자체가 상태다. 가져오기 폴더의 파일을 백업폴더/YYYY-MM/그룹명/ 으로 '이동'한다.
+"""
+import hashlib, json, math, os, re, shutil, subprocess, sys, threading, time
+from datetime import datetime
+from pathlib import Path
+
+import urllib.request
+
+import imageio_ffmpeg
+import pythoncom, win32com.client
+from win32com.shell import shell
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QPixmap
+from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel, QListView, QListWidget,
+                               QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSplitter,
+                               QVBoxLayout, QWidget)
+from PIL import Image, ImageOps
+from pillow_heif import register_heif_opener
+
+register_heif_opener()
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+PHOTO = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".dng"}
+VIDEO = {".mov", ".mp4", ".m4v"}
+NOWHERE = "위치없음"
+RADIUS_KM = 1.0  # 이 거리 안이면 같은 장소
+NOWINDOW = subprocess.CREATE_NO_WINDOW
+STATUS = {"busy": False, "text": "", "error": "", "cancel": False, "result": None}
+
+PICTURES = Path.home() / "Pictures"
+INBOX = PICTURES / "iPhone_가져오기"
+BACKUP = PICTURES / "iPhone_백업"
+LOCK = threading.Lock()
+ITEMS = {}  # key -> dict
+if sys.stdout is None:  # 창 전용 exe 에는 콘솔이 없다
+    sys.stdout = sys.stderr = open(os.devnull, "w")
+
+
+def km(a, b):
+    lat1, lon1, lat2, lon2 = map(math.radians, (*a, *b))
+    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 12742 * math.asin(math.sqrt(h))
+
+
+def safe_name(name):
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")[:60].rstrip(" .")
+    if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", name):
+        name = "_" + name
+    return name
+
+
+def read_meta(path):
+    """(촬영시각 ISO, (위도, 경도) 또는 None)"""
+    date = gps = None
+    try:
+        if path.suffix.lower() in VIDEO:
+            out = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True,
+                                 encoding="utf-8", errors="replace", timeout=60,
+                                 creationflags=NOWINDOW).stderr
+            m = (re.search(r"quicktime\.creationdate\s*:\s*([\d\-T:]{19})", out)
+                 or re.search(r"creation_time\s*:\s*([\d\-T:]{19})", out))  # 후자는 UTC
+            date = m and m[1]
+            m = re.search(r"(?:ISO6709|location)\s*:\s*([+-][\d.]+)([+-][\d.]+)", out)
+            gps = m and (float(m[1]), float(m[2]))
+        else:
+            with Image.open(path) as im:
+                exif = im.getexif()
+                raw = exif.get_ifd(0x8769).get(36867) or exif.get(306)
+                if raw:
+                    date = datetime.strptime(raw[:19], "%Y:%m:%d %H:%M:%S").isoformat()
+                g = exif.get_ifd(0x8825)
+                if 2 in g and 4 in g:
+                    def deg(v, ref):
+                        d = float(v[0]) + float(v[1]) / 60 + float(v[2]) / 3600
+                        return -d if ref in ("S", "W") else d
+                    gps = (deg(g[2], g.get(1)), deg(g[4], g.get(3)))
+    except Exception as e:
+        print("메타데이터 읽기 실패:", path.name, e)
+    if gps and (gps == (0, 0) or any(math.isnan(x) for x in gps)):
+        gps = None
+    return date or datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds"), gps
+
+
+def load_json(name, default):
+    try:
+        return json.loads((BACKUP / name).read_text("utf-8"))
+    except FileNotFoundError:
+        return default
+
+
+def save_json(name, data):
+    tmp = BACKUP / (name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    tmp.replace(BACKUP / name)
+
+
+def place_for(gps, places):
+    """가까운 장소를 찾고, 없으면 좌표 이름으로 새로 만든다."""
+    near = min(places, key=lambda p: km(gps, p["gps"]), default=None)
+    if near and km(gps, near["gps"]) <= RADIUS_KM:
+        return near
+    places.append({"name": f"장소_{gps[0]:.3f}_{gps[1]:.3f}", "gps": list(gps)})
+    return places[-1]
+
+
+def place_name(gps):
+    """좌표 -> '시 구 동' 지명 (OpenStreetMap). 실패하면 None. 좌표가 외부 서버로 전송된다."""
+    url = ("https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=16&accept-language=ko"
+           f"&lat={gps[0]:.5f}&lon={gps[1]:.5f}")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "photo-organizer/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            a = json.load(r).get("address", {})
+    except Exception as e:
+        print("지명 조회 실패:", e)
+        return None
+    finally:
+        time.sleep(1)  # 서비스 이용 규칙: 초당 1회
+    parts = []
+    for keys in (("city", "province", "state", "country"), ("borough", "city_district", "county", "town"),
+                 ("suburb", "quarter", "neighbourhood", "village", "road")):
+        value = next((a[k] for k in keys if a.get(k)), None)
+        if value and value not in parts:
+            parts.append(value)
+    return safe_name(" ".join(parts)) or None
+
+
+def name_places(places):
+    """좌표 이름(장소_...)을 지명으로 바꾸고, 이미 백업한 폴더도 함께 옮긴다."""
+    todo = [p for p in places if p["name"].startswith("장소_")]
+    for n, place in enumerate(todo, 1):
+        if STATUS["cancel"]:
+            return
+        STATUS["text"] = f"지명 확인 중 {n}/{len(todo)}"
+        old, new = place["name"], place_name(place["gps"])
+        if not new:
+            continue
+        place["name"] = new
+        for item in ITEMS.values():
+            if item["group"] == old:
+                if item["done"]:
+                    move(item, new)
+                else:
+                    item["group"] = new
+
+
+def scan():
+    INBOX.mkdir(parents=True, exist_ok=True)
+    BACKUP.mkdir(parents=True, exist_ok=True)
+    cache, places = load_json("cache.json", {}), load_json("places.json", [])
+    ITEMS.clear()
+    files = [p for root in (INBOX, BACKUP) for p in root.rglob("*")
+             if p.suffix.lower() in PHOTO | VIDEO and ".thumbs" not in p.parts and p.is_file()]
+    for n, p in enumerate(files, 1):
+        st = p.stat()
+        key = hashlib.sha1(f"{p.name}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()
+        while key in ITEMS:  # 똑같은 파일이 두 곳에 있어도 둘 다 표시
+            key += "x"
+        if key.rstrip("x") not in cache:
+            cache[key.rstrip("x")] = read_meta(p)
+        date, gps = cache[key.rstrip("x")]
+        done = p.is_relative_to(BACKUP) and len(p.relative_to(BACKUP).parts) == 3
+        group = p.parent.name if done else (place_for(gps, places)["name"] if gps else NOWHERE)
+        month = p.parent.parent.name if done else date[:7]
+        ITEMS[key] = dict(path=p, date=date, gps=gps, group=group, month=month, done=done)
+        if n % 200 == 0:
+            save_json("cache.json", cache)
+        STATUS["text"] = f"사진 분석 중 {n}/{len(files)}"
+        if n % 200 == 0:
+            save_json("cache.json", cache)
+    save_json("cache.json", cache)
+    name_places(places)
+    save_json("places.json", places)
+
+
+def move(item, group):
+    """백업폴더/월/그룹 으로 이동. 같은 이름이 있으면 번호를 붙이고 절대 덮어쓰지 않는다."""
+    src = item["path"]
+    folder = BACKUP / item["month"] / group
+    folder.mkdir(parents=True, exist_ok=True)
+    dst, n = folder / src.name, 1
+    if dst != src:
+        while dst.exists():
+            dst, n = folder / f"{src.stem}_{n}{src.suffix}", n + 1
+        shutil.move(src, dst)
+        if src.is_relative_to(BACKUP):
+            for d in (src.parent, src.parent.parent):
+                if d != BACKUP and not any(d.iterdir()):
+                    d.rmdir()
+    item.update(path=dst, group=group, done=True)
+
+
+def assign(keys, name):
+    """선택 항목을 그룹으로 보낸다. 좌표가 있으면 그 장소의 이름으로 기억한다."""
+    name = safe_name(name)
+    if not name:
+        raise ValueError("사용할 수 없는 이름입니다")
+    places = load_json("places.json", [])
+    for k in keys:
+        item = ITEMS[k]
+        if item["gps"] and name != NOWHERE:
+            place = place_for(item["gps"], places)
+            if place["name"] == item["group"] or place["name"].startswith("장소_"):
+                place["name"] = name
+        move(item, name)
+    save_json("places.json", places)
+
+
+def iphone_storage():
+    shell = win32com.client.Dispatch("Shell.Application")
+    for device in shell.NameSpace(17).Items():  # 17 = 내 PC
+        if "iPhone" in device.Name:
+            for storage in device.GetFolder.Items():
+                return storage.GetFolder
+    raise RuntimeError("아이폰을 찾을 수 없습니다. USB 연결, 잠금 해제, '이 컴퓨터 신뢰'를 확인하세요.")
+
+
+def copy_file(shell, item, name, size, stage):
+    """아이폰 파일 1개를 stage 로 복사하고 크기가 맞을 때까지 기다린다."""
+    target = stage / name
+    target.unlink(missing_ok=True)
+    shell.NameSpace(str(stage)).CopyHere(item, 0x14)
+    last, since = -1, time.time()
+    while True:
+        pythoncom.PumpWaitingMessages()
+        now = target.stat().st_size if target.exists() else 0
+        if now == size:
+            return target
+        if now != last:
+            last, since = now, time.time()
+        elif time.time() - since > 60:
+            raise RuntimeError(f"{name} 복사가 멈췄습니다 ({now}/{size} 바이트). 아이폰 연결과 "
+                               "'설정 > 앱 > 사진 > 원본 유지'를 확인하세요.")
+        time.sleep(0.1)
+
+
+def phone_files(storage, start="", end=""):
+    """기간(YYYY-MM) 안의 아이폰 사진/동영상: (폴더명, 파일명, 항목)"""
+    for folder in storage.Items():
+        label = folder.Name
+        m = re.match(r"(\d{4})(\d{2})", label)
+        month = f"{m[1]}-{m[2]}" if m else ""
+        if (start and month < start) or (end and (not month or month > end)):
+            continue
+        for item in folder.GetFolder.Items():
+            name = item.ExtendedProperty("System.FileName") or item.Name
+            if Path(name).suffix.lower() in PHOTO | VIDEO:
+                yield label, name, item
+
+
+def find_deletable(storage, start="", end=""):
+    """PC 에 이름과 크기가 같은 파일이 있는 아이폰 파일만 고른다. (삭제대상, PC에 없는 수)"""
+    have = {}
+    for root in (INBOX, BACKUP):
+        for p in root.rglob("*"):
+            if ".thumbs" not in p.parts and p.suffix.lower() in PHOTO | VIDEO and p.is_file():
+                size = p.stat().st_size
+                # 가져올 때 이름이 겹치면 _1 을 붙였으므로 원래 이름으로도 등록
+                for name in {p.name, re.sub(r"_\d+(?=\.\w+$)", "", p.name)}:
+                    have.setdefault((name.lower(), size), set()).add(p)
+    targets, missing, used = [], 0, set()
+    for label, name, item in phone_files(storage, start, end):
+        if STATUS["cancel"]:
+            return [], 0
+        STATUS["text"] = f"삭제할 수 있는 파일 확인 중: {label}/{name}"
+        size = int(item.ExtendedProperty("System.Size"))
+        free = have.get((name.lower(), size), set()) - used  # PC 파일 하나는 한 번만 인정
+        if free:
+            used.add(free.pop())
+            targets.append((label, name, size, shell.SHGetIDListFromObject(item._oleobj_)))
+        else:
+            missing += 1
+    return targets, missing
+
+
+def delete_from_phone(targets):
+    """아이폰에서 삭제한다. 되돌릴 수 없다."""
+    op = pythoncom.CoCreateInstance(shell.CLSID_FileOperation, None, pythoncom.CLSCTX_ALL,
+                                    shell.IID_IFileOperation)
+    op.SetOperationFlags(0x4 | 0x10 | 0x400)  # 진행창, 확인창, 오류창 없음
+    for *_, pidl in targets:
+        op.DeleteItem(shell.SHCreateShellItem(None, None, pidl))
+    STATUS["text"] = f"아이폰에서 {len(targets)}개 삭제 중"
+    op.PerformOperations()
+
+
+def import_files(storage, start="", end=""):
+    """start~end(YYYY-MM) 폴더의 새 파일만 가져온다. 아이폰의 파일은 지우지 않는다."""
+    shell = win32com.client.Dispatch("Shell.Application")
+    stage = INBOX.parent / ".iphone_staging"
+    for d in (stage, INBOX, BACKUP):
+        d.mkdir(parents=True, exist_ok=True)
+    done = set(load_json("imported.json", []))
+    count = skipped = streak = 0
+    failed = []
+    for label, name, item in phone_files(storage, start, end):
+            if STATUS["cancel"]:
+                return count, skipped, failed
+            size = int(item.ExtendedProperty("System.Size"))
+            key = f"{label}/{name}|{size}"
+            dst = INBOX / safe_name(label) / name
+            if key in done or (dst.exists() and dst.stat().st_size == size):
+                skipped += 1
+                continue
+            STATUS["text"] = f"{label} 가져오는 중: {name} (완료 {count}, 건너뜀 {skipped})"
+            try:
+                copied = copy_file(shell, item, name, size, stage)
+            except RuntimeError as e:
+                failed.append(f"{label}/{name}")
+                streak += 1
+                if streak >= 10:  # 연결이 끊긴 경우까지 계속 기다리지 않는다
+                    raise RuntimeError(f"10개 연속 실패해 중단했습니다. {e}")
+                continue
+            streak = 0
+            dst.parent.mkdir(exist_ok=True)
+            n = 1
+            while dst.exists():
+                dst, n = dst.parent / f"{Path(name).stem}_{n}{Path(name).suffix}", n + 1
+            shutil.move(copied, dst)
+            count += 1
+            done.add(key)
+            save_json("imported.json", sorted(done))
+    return count, skipped, failed
+
+
+def run_job(fn):
+    """오래 걸리는 작업을 뒤에서 돌린다. 화면은 STATUS 를 보여준다."""
+    if STATUS["busy"]:
+        return
+    STATUS.update(busy=True, text="준비 중", error="", cancel=False, result=None)
+
+    def work():
+        pythoncom.CoInitialize()
+        try:
+            with LOCK:
+                try:
+                    STATUS["result"] = fn()
+                finally:
+                    scan()
+        except Exception as e:
+            STATUS["error"] = str(e)
+        finally:
+            STATUS["busy"] = False
+            pythoncom.CoUninitialize()
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def thumb(item, key):
+    cache = BACKUP / ".thumbs" / f"{key.rstrip('x')}.jpg"
+    if not cache.exists():
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        path = item["path"]
+        tmp = cache.with_name(f"{cache.stem}.{threading.get_ident()}.tmp.jpg")
+        if path.suffix.lower() in VIDEO:
+            subprocess.run([FFMPEG, "-v", "error", "-y", "-i", str(path), "-frames:v", "1",
+                            "-vf", "scale=240:-2", str(tmp)], timeout=60, check=True, creationflags=NOWINDOW)
+        else:
+            with Image.open(path) as im:
+                im = ImageOps.exif_transpose(im)
+                im.thumbnail((240, 240))
+                im.convert("RGB").save(tmp, "JPEG", quality=75)
+        try:
+            tmp.replace(cache)
+        except PermissionError:  # 다른 작업이 먼저 만들어 읽는 중
+            tmp.unlink()
+    return cache.read_bytes()
+
+
+ALL = "전체"
+SIZE = 160
+
+
+class Signals(QObject):
+    ready = Signal(int, str, QImage)
+
+
+class ThumbTask(QRunnable):
+    def __init__(self, signals, generation, key, item):
+        super().__init__()
+        self.args = signals, generation, key, item
+
+    def run(self):
+        signals, generation, key, item = self.args
+        try:
+            image = QImage.fromData(thumb(item, key))
+        except Exception as e:
+            print("썸네일 실패:", item["path"].name, e)
+            return
+        signals.ready.emit(generation, key, image)
+
+
+def button(text, slot, layout):
+    b = QPushButton(text)
+    b.clicked.connect(slot)
+    layout.addWidget(b)
+    return b
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("사진 정리")
+        self.resize(1200, 800)
+        self.pool = QThreadPool()
+        self.pool.setMaxThreadCount(4)
+        self.signals = Signals()
+        self.signals.ready.connect(self.set_icon)
+        self.generation, self.cells, self.was_busy, self.after = 0, {}, False, None
+
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+
+        # 가져오기 줄
+        self.import_bar = QWidget()
+        row = QHBoxLayout(self.import_bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        now = time.localtime()
+        months = [f"{y}-{m:02}" for y in range(now.tm_year, 2006, -1) for m in range(12, 0, -1)
+                  if (y, m) <= (now.tm_year, now.tm_mon)]
+        self.start, self.end = QComboBox(), QComboBox()
+        row.addWidget(QLabel("아이폰에서 가져오기"))
+        for combo, first, w in ((self.start, "처음부터", None), (self.end, "끝까지", None)):
+            combo.addItem(first, "")
+            for m in months:
+                combo.addItem(m, m)
+            row.addWidget(combo)
+        self.start.setCurrentIndex(1)
+        self.end.setCurrentIndex(1)
+        button("가져오기", self.import_phone, row)
+        button("가져온 파일 아이폰에서 삭제", self.find_on_phone, row)
+        row.addStretch()
+        outer.addWidget(self.import_bar)
+
+        # 정리 줄
+        self.edit_bar = QWidget()
+        row = QHBoxLayout(self.edit_bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.month = QComboBox()
+        self.month.setMinimumWidth(220)
+        self.month.currentIndexChanged.connect(self.show_groups)
+        row.addWidget(self.month)
+        self.name = QComboBox()
+        self.name.setEditable(True)
+        self.name.setInsertPolicy(QComboBox.NoInsert)
+        self.name.setMinimumWidth(220)
+        self.name.lineEdit().setPlaceholderText("그룹 이름")
+        row.addWidget(self.name)
+        button("선택 항목을 이 그룹으로", self.assign_selected, row)
+        button("이 달 전체 백업", self.backup_month, row)
+        button("지도", self.open_map, row)
+        button("새로고침", lambda: run_job(lambda: None), row)
+        row.addStretch()
+        outer.addWidget(self.edit_bar)
+
+        split = QSplitter()
+        self.groups = QListWidget()
+        self.groups.currentItemChanged.connect(self.show_thumbs)
+        self.thumbs = QListWidget()
+        self.thumbs.setViewMode(QListView.IconMode)
+        self.thumbs.setResizeMode(QListView.Adjust)
+        self.thumbs.setMovement(QListView.Static)
+        self.thumbs.setSelectionMode(QListWidget.ExtendedSelection)
+        self.thumbs.setUniformItemSizes(True)
+        self.thumbs.setIconSize(QSize(SIZE, SIZE))
+        self.thumbs.setGridSize(QSize(SIZE + 16, SIZE + 36))
+        self.thumbs.itemDoubleClicked.connect(
+            lambda cell: os.startfile(ITEMS[cell.data(Qt.UserRole)]["path"]))
+        split.addWidget(self.groups)
+        split.addWidget(self.thumbs)
+        split.setSizes([260, 940])
+        outer.addWidget(split, 1)
+
+        bottom = QHBoxLayout()
+        self.status = QLabel()
+        bottom.addWidget(self.status, 1)
+        bottom.addWidget(QLabel("지명 © OpenStreetMap"))
+        self.stop = button("중지", lambda: STATUS.update(cancel=True), bottom)
+        self.stop.hide()
+        outer.addLayout(bottom)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(200)
+
+    def halt_thumbs(self):
+        """파일을 옮기기 전에 썸네일 작업을 끝낸다 (열린 파일은 이동할 수 없다)."""
+        self.generation += 1
+        self.pool.clear()
+        self.pool.waitForDone()
+
+    def poll(self):
+        busy = STATUS["busy"]
+        if busy:
+            self.status.setText(STATUS["text"])
+        if busy != self.was_busy:
+            self.was_busy = busy
+            self.import_bar.setEnabled(not busy)
+            self.edit_bar.setEnabled(not busy)
+            self.stop.setVisible(busy)
+            if busy:
+                self.halt_thumbs()
+                self.month.clear()
+            else:
+                self.refresh()
+                after, self.after = self.after, None
+                if STATUS["error"]:
+                    QMessageBox.warning(self, "사진 정리", STATUS["error"])
+                elif after and not STATUS["cancel"]:
+                    after(STATUS["result"])
+
+    def start_job(self, fn):
+        self.halt_thumbs()
+        run_job(fn)
+        self.poll()
+
+    def refresh(self):
+        month, group = self.month.currentData(), self.group()
+        self.month.blockSignals(True)
+        self.month.clear()
+        for m in sorted({i["month"] for i in ITEMS.values()}, reverse=True):
+            rows = [i for i in ITEMS.values() if i["month"] == m]
+            left = sum(not i["done"] for i in rows)
+            self.month.addItem(f"{m}  ({len(rows)}개, 미백업 {left})", m)
+        self.month.setCurrentIndex(max(self.month.findData(month), 0))
+        self.month.blockSignals(False)
+        typed = self.name.currentText()
+        self.name.clear()
+        self.name.addItems(sorted({i["group"] for i in ITEMS.values()}))
+        self.name.setCurrentText(typed)
+        self.status.setText(f"사진 {len(ITEMS)}개" if ITEMS else "사진이 없습니다. 위에서 아이폰 사진을 가져오세요.")
+        self.show_groups(keep=group)
+
+    def group(self):
+        cell = self.groups.currentItem()
+        return cell.data(Qt.UserRole) if cell else None
+
+    def month_rows(self):
+        month = self.month.currentData()
+        return sorted(((k, i) for k, i in ITEMS.items() if i["month"] == month),
+                      key=lambda r: (r[1]["date"], r[0]))
+
+    def show_groups(self, _=None, keep=None):
+        counts = {}
+        for _key, item in self.month_rows():
+            counts[item["group"]] = counts.get(item["group"], 0) + 1
+        self.groups.blockSignals(True)
+        self.groups.clear()
+        rows = [(ALL, sum(counts.values()))] + sorted(counts.items()) if counts else []
+        for group, n in rows:
+            cell = QListWidgetItem(f"{group}  ({n})")
+            cell.setData(Qt.UserRole, group)
+            self.groups.addItem(cell)
+            if group == keep:
+                self.groups.setCurrentItem(cell)
+        if rows and not self.groups.currentItem():
+            self.groups.setCurrentRow(0)
+        self.groups.blockSignals(False)
+        self.show_thumbs()
+
+    def show_thumbs(self, *_):
+        self.generation += 1
+        self.pool.clear()
+        self.thumbs.clear()
+        self.cells = {}
+        group = self.group()
+        blank = QPixmap(SIZE, SIZE)
+        blank.fill(QColor("#333"))
+        for key, item in self.month_rows():
+            if group not in (ALL, item["group"]):
+                continue
+            mark = ("▶ " if item["path"].suffix.lower() in VIDEO else "") + ("✔ " if item["done"] else "")
+            cell = QListWidgetItem(QIcon(blank), mark + item["date"][5:16].replace("T", " "))
+            cell.setData(Qt.UserRole, key)
+            cell.setToolTip(f"{item['path']}\n{item['group']}")
+            self.thumbs.addItem(cell)
+            self.cells[key] = cell
+            self.pool.start(ThumbTask(self.signals, self.generation, key, item))
+
+    def set_icon(self, generation, key, image):
+        if generation == self.generation and key in self.cells:
+            self.cells[key].setIcon(QIcon(QPixmap.fromImage(image)))
+
+    def import_phone(self):
+        start, end = self.period()
+        if not (start or end) and QMessageBox.question(self, "사진 정리", "전체를 가져올까요?") != QMessageBox.Yes:
+            return
+        self.after = self.report_import
+        self.start_job(lambda: import_files(iphone_storage(), start, end))
+
+    def period(self):
+        start, end = self.start.currentData(), self.end.currentData()
+        return (end, start) if start and end and start > end else (start, end)
+
+    def find_on_phone(self):
+        start, end = self.period()
+        self.after = self.confirm_delete
+        self.start_job(lambda: find_deletable(iphone_storage(), start, end))
+
+    def confirm_delete(self, found):
+        targets, missing = found
+        if not targets:
+            return QMessageBox.information(
+                self, "사진 정리", f"삭제할 파일이 없습니다. (PC에 없는 아이폰 파일 {missing}개)")
+        start, end = self.period()
+        text = (f"기간: {start or '처음부터'} ~ {end or '끝까지'}\n"
+                f"PC에 있는 것이 확인된 {len(targets)}개를 아이폰에서 삭제합니다.\n"
+                f"PC에 없는 {missing}개는 남깁니다.\n\n"
+                "되돌릴 수 없습니다. '최근 삭제된 항목'에도 남지 않을 수 있습니다.\n"
+                "iCloud 사진을 쓰면 iCloud 에서도 사라질 수 있습니다.")
+        if QMessageBox.warning(self, "아이폰에서 삭제", text, QMessageBox.Yes | QMessageBox.No,
+                               QMessageBox.No) != QMessageBox.Yes:
+            return
+
+        def delete():
+            delete_from_phone(targets)
+            wanted = {(label, name) for label, name, *_ in targets}
+            left = sum((label, name) in wanted for label, name, _ in phone_files(iphone_storage(), start, end))
+            return len(targets) - left, left
+
+        self.after = self.report_delete
+        self.start_job(delete)
+
+    def report_delete(self, result):
+        deleted, left = result
+        text = f"{deleted}개를 삭제했습니다."
+        if left:
+            text += (f"\n{left}개는 삭제되지 않았습니다. 아이폰이 PC에서의 삭제를 거부하면"
+                     " (iCloud 사진 사용 중 등) 사진 앱에서 직접 삭제하세요.")
+        QMessageBox.information(self, "사진 정리", text)
+
+    def report_import(self, result):
+        count, skipped, failed = result
+        text = f"가져옴 {count}개, 이미 있음 {skipped}개, 실패 {len(failed)}개"
+        if failed:
+            text += "\n\n아이폰이 아래 파일의 데이터를 보내지 않았습니다.\n" + chr(10).join(failed[:15])
+            text += ("\n\niCloud 사진의 '저장 공간 최적화'를 쓰면 원본이 폰에 없을 수 있습니다. "
+                     "'원본 다운로드 및 유지'와 '설정 > 앱 > 사진 > 원본 유지'를 확인하고, "
+                     "아이폰 잠금을 푼 채 다시 가져오세요.")
+        QMessageBox.information(self, "사진 정리", text)
+
+    def apply(self, action):
+        self.halt_thumbs()
+        try:
+            action()
+        except Exception as e:
+            QMessageBox.warning(self, "사진 정리", f"실패: {e}")
+            run_job(lambda: None)
+        self.refresh()
+
+    def assign_selected(self):
+        keys = [c.data(Qt.UserRole) for c in self.thumbs.selectedItems()]
+        name = self.name.currentText().strip()
+        if not keys or not name:
+            return QMessageBox.information(
+                self, "사진 정리", "사진을 선택(Ctrl+A: 전체)하고 그룹 이름을 입력하세요.")
+        self.apply(lambda: assign(keys, name))
+
+    def backup_month(self):
+        rows = [i for _, i in self.month_rows() if not i["done"]]
+        if rows and QMessageBox.question(
+                self, "사진 정리", f"{len(rows)}개를 현재 그룹명 폴더로 옮길까요?") == QMessageBox.Yes:
+            self.apply(lambda: [move(i, i["group"]) for i in rows])
+
+    def open_map(self):
+        cells = self.thumbs.selectedItems() or [self.thumbs.item(n) for n in range(self.thumbs.count())]
+        gps = next((g for c in cells if (g := ITEMS[c.data(Qt.UserRole)]["gps"])), None)
+        if not gps:
+            return QMessageBox.information(self, "사진 정리", "위치정보가 없습니다.")
+        QDesktopServices.openUrl(QUrl(f"https://www.google.com/maps?q={gps[0]},{gps[1]}"))
+
+    def closeEvent(self, event):
+        STATUS["cancel"] = True
+        self.halt_thumbs()
+        super().closeEvent(event)
+
+
+def dark_app():
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setStyle("Fusion")
+    app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
+    return app
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        INBOX, BACKUP = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    app = dark_app()
+    window = Window()
+    window.show()
+    run_job(lambda: None)
+    sys.exit(app.exec())
