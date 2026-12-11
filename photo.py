@@ -534,6 +534,11 @@ def thumb(item, key):
             tmp.replace(cache)
         except PermissionError:  # 다른 작업이 먼저 만들어 읽는 중
             tmp.unlink()
+    for attempt in range(5):  # 다른 스레드가 같은 썸네일을 교체하는 순간에는 잠시 읽을 수 없다
+        try:
+            return cache.read_bytes()
+        except PermissionError:
+            time.sleep(0.05 * (attempt + 1))
     return cache.read_bytes()
 
 
