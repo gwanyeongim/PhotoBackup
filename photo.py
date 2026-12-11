@@ -1,6 +1,6 @@
-"""아이폰 사진 정리기: 월별 썸네일, 위치별 그룹, 그룹명 = 백업 폴더명.
+"""아이폰 사진 정리기: 타일 썸네일, 위치별 그룹, 그룹명 = 백업 폴더명.
 
-폴더 구조 자체가 상태다. 가져오기 폴더의 파일을 백업폴더/YYYY-MM/그룹명/ 으로 '이동'한다.
+폴더 구조 자체가 상태다. 가져오기 폴더의 파일을 백업폴더/장소명/ 으로 '이동'한다. 촬영 시기가 달라도 같은 장소는 한 폴더다.
 """
 import hashlib, json, math, os, re, shutil, subprocess, sys, threading, time
 from datetime import datetime
@@ -11,10 +11,12 @@ import urllib.request
 import imageio_ffmpeg
 import pythoncom, win32com.client
 from win32com.shell import shell
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QPixmap
-from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel, QListView, QListWidget,
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import (QColor, QDesktopServices, QIcon, QImage, QKeySequence, QLinearGradient, QPainter,
+                           QPainterPath, QPen, QPixmap, QShortcut)
+from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QInputDialog, QLabel, QListView, QListWidget,
                                QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSplitter,
+                               QStyle, QStyledItemDelegate,
                                QVBoxLayout, QWidget)
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
@@ -160,10 +162,13 @@ def scan():
         if key.rstrip("x") not in cache:
             cache[key.rstrip("x")] = read_meta(p)
         date, gps = cache[key.rstrip("x")]
-        done = p.is_relative_to(BACKUP) and len(p.relative_to(BACKUP).parts) == 3
+        parts = p.relative_to(BACKUP).parts if p.is_relative_to(BACKUP) else ()
+        old_layout = len(parts) == 3 and re.fullmatch(r"\d{4}-\d{2}", parts[0])
+        done = len(parts) == 2 or bool(old_layout)
         group = p.parent.name if done else (place_for(gps, places)["name"] if gps else NOWHERE)
-        month = p.parent.parent.name if done else date[:7]
-        ITEMS[key] = dict(path=p, date=date, gps=gps, group=group, month=month, done=done)
+        ITEMS[key] = dict(path=p, date=date, gps=gps, group=group, month=date[:7], done=done)
+        if old_layout:
+            move(ITEMS[key], group)
         if n % 200 == 0:
             save_json("cache.json", cache)
         STATUS["text"] = f"사진 분석 중 {n}/{len(files)}"
@@ -175,9 +180,9 @@ def scan():
 
 
 def move(item, group):
-    """백업폴더/월/그룹 으로 이동. 같은 이름이 있으면 번호를 붙이고 절대 덮어쓰지 않는다."""
+    """백업폴더/그룹 으로 이동. 같은 이름이 있으면 번호를 붙이고 절대 덮어쓰지 않는다."""
     src = item["path"]
-    folder = BACKUP / item["month"] / group
+    folder = BACKUP / group
     folder.mkdir(parents=True, exist_ok=True)
     dst, n = folder / src.name, 1
     if dst != src:
@@ -185,9 +190,10 @@ def move(item, group):
             dst, n = folder / f"{src.stem}_{n}{src.suffix}", n + 1
         shutil.move(src, dst)
         if src.is_relative_to(BACKUP):
-            for d in (src.parent, src.parent.parent):
-                if d != BACKUP and not any(d.iterdir()):
-                    d.rmdir()
+            d = src.parent
+            while d != BACKUP and not any(d.iterdir()):  # 비게 된 폴더 정리
+                d.rmdir()
+                d = d.parent
     item.update(path=dst, group=group, done=True)
 
 
@@ -205,6 +211,22 @@ def assign(keys, name):
                 place["name"] = name
         move(item, name)
     save_json("places.json", places)
+
+
+def rename_group(old, new):
+    """장소 이름 변경: 전 기간의 사진을 새 이름 폴더로 옮긴다. 이미 있는 이름이면 합쳐진다."""
+    name = safe_name(new)
+    if not name or name in (NOWHERE, "전체"):
+        raise ValueError("사용할 수 없는 이름입니다")
+    places = load_json("places.json", [])
+    for place in places:
+        if place["name"] == old:
+            place["name"] = name
+    save_json("places.json", places)
+    for item in ITEMS.values():
+        if item["group"] == old:
+            move(item, name)
+    return name
 
 
 def iphone_storage():
@@ -369,7 +391,103 @@ def thumb(item, key):
 
 
 ALL = "전체"
-SIZE = 160
+SIZE = 170
+GAP = 5  # 타일 사이 여백의 절반
+ACCENT = QColor("#3d8bfd")
+DONE, MOVIE = Qt.UserRole + 1, Qt.UserRole + 2
+
+
+def tile_rect(cell):
+    return cell.adjusted(GAP, GAP, -GAP, -GAP)
+
+
+def check_rect(cell):
+    t = tile_rect(cell)
+    return QRect(t.right() - 32, t.top() + 6, 26, 26)
+
+
+class Tile(QStyledItemDelegate):
+    """정사각 타일: 사진을 꽉 채우고 선택 원, 백업/동영상 표시, 촬영일을 얹는다."""
+
+    def sizeHint(self, option, index):
+        return QSize(SIZE + 2 * GAP, SIZE + 2 * GAP)
+
+    def paint(self, painter, option, index):
+        selected = bool(option.state & QStyle.State_Selected)
+        hover = bool(option.state & QStyle.State_MouseOver)
+        rect = QRectF(tile_rect(option.rect))
+        painter.save()
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        shape = QPainterPath()
+        shape.addRoundedRect(rect, 10, 10)
+        painter.setClipPath(shape)
+        painter.fillRect(rect, QColor("#333"))
+        icon = index.data(Qt.DecorationRole)
+        if icon and not icon.isNull():
+            pix = icon.pixmap(icon.availableSizes()[0])
+            side = min(pix.width(), pix.height())
+            crop = QRect((pix.width() - side) // 2, (pix.height() - side) // 2, side, side)
+            painter.drawPixmap(rect.toRect(), pix, crop)
+        if selected:
+            painter.fillRect(rect, QColor(61, 139, 253, 70))
+        elif hover:
+            painter.fillRect(rect, QColor(255, 255, 255, 30))
+
+        bar = QRectF(rect.left(), rect.bottom() - 34, rect.width(), 34)
+        shade = QLinearGradient(bar.topLeft(), bar.bottomLeft())
+        shade.setColorAt(0, QColor(0, 0, 0, 0))
+        shade.setColorAt(1, QColor(0, 0, 0, 190))
+        painter.fillRect(bar, shade)
+        painter.setPen(Qt.white)
+        text = bar.adjusted(8, 10, -8, -3)
+        painter.drawText(text, Qt.AlignLeft | Qt.AlignVCenter, index.data(Qt.DisplayRole))
+        if index.data(DONE):
+            painter.setPen(QColor("#6fdc8c"))
+            painter.drawText(text, Qt.AlignRight | Qt.AlignVCenter, "✔ 백업")
+        if index.data(MOVIE):
+            badge = QRectF(rect.left() + 6, rect.top() + 6, 28, 22)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 160))
+            painter.drawRoundedRect(badge, 6, 6)
+            painter.setPen(Qt.white)
+            painter.drawText(badge, Qt.AlignCenter, "▶")
+
+        circle = QRectF(check_rect(option.rect))
+        painter.setPen(QPen(Qt.white, 2))
+        painter.setBrush(ACCENT if selected else QColor(0, 0, 0, 90))
+        painter.drawEllipse(circle)
+        if selected:
+            painter.setPen(QPen(Qt.white, 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            o = circle.topLeft().toPoint()
+            painter.drawPolyline([o + QPoint(7, 13), o + QPoint(11, 18), o + QPoint(19, 9)])
+        painter.setClipping(False)
+        if selected:
+            painter.setPen(QPen(ACCENT, 4))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(rect, 10, 10)
+        painter.restore()
+
+
+class Tiles(QListWidget):
+    """누를 때마다 선택이 켜지고 꺼진다(Ctrl+A: 전체). 오른쪽 클릭은 원본 열기."""
+
+    def __init__(self):
+        super().__init__()
+        self.setViewMode(QListView.IconMode)
+        self.setResizeMode(QListView.Adjust)
+        self.setMovement(QListView.Static)
+        self.setSelectionMode(QListWidget.MultiSelection)
+        self.setUniformItemSizes(True)
+        self.setIconSize(QSize(SIZE, SIZE))
+        self.setItemDelegate(Tile(self))
+        self.setVerticalScrollMode(QListView.ScrollPerPixel)
+        self.setMouseTracking(True)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            super().mousePressEvent(event)
+        elif event.button() == Qt.RightButton and (cell := self.itemAt(event.position().toPoint())):
+            os.startfile(ITEMS[cell.data(Qt.UserRole)]["path"])
 
 
 class Signals(QObject):
@@ -449,7 +567,10 @@ class Window(QMainWindow):
         self.name.lineEdit().setPlaceholderText("그룹 이름")
         row.addWidget(self.name)
         button("선택 항목을 이 그룹으로", self.assign_selected, row)
-        button("이 달 전체 백업", self.backup_month, row)
+        button("전체 선택", lambda: self.thumbs.selectAll(), row)
+        button("선택 해제", lambda: self.thumbs.clearSelection(), row)
+        button("선택한 사진 백업", self.backup_selected, row)
+        button("장소 이름 변경", self.rename_selected, row)
         button("지도", self.open_map, row)
         button("새로고침", lambda: run_job(lambda: None), row)
         row.addStretch()
@@ -458,16 +579,10 @@ class Window(QMainWindow):
         split = QSplitter()
         self.groups = QListWidget()
         self.groups.currentItemChanged.connect(self.show_thumbs)
-        self.thumbs = QListWidget()
-        self.thumbs.setViewMode(QListView.IconMode)
-        self.thumbs.setResizeMode(QListView.Adjust)
-        self.thumbs.setMovement(QListView.Static)
-        self.thumbs.setSelectionMode(QListWidget.ExtendedSelection)
-        self.thumbs.setUniformItemSizes(True)
-        self.thumbs.setIconSize(QSize(SIZE, SIZE))
-        self.thumbs.setGridSize(QSize(SIZE + 16, SIZE + 36))
-        self.thumbs.itemDoubleClicked.connect(
-            lambda cell: os.startfile(ITEMS[cell.data(Qt.UserRole)]["path"]))
+        self.thumbs = Tiles()
+        self.thumbs.itemSelectionChanged.connect(self.show_selection)
+        self.groups.itemDoubleClicked.connect(self.rename_selected)
+        QShortcut(QKeySequence(Qt.Key_F2), self.groups, self.rename_selected, context=Qt.WidgetShortcut)
         split.addWidget(self.groups)
         split.addWidget(self.thumbs)
         split.setSizes([260, 940])
@@ -476,6 +591,8 @@ class Window(QMainWindow):
         bottom = QHBoxLayout()
         self.status = QLabel()
         bottom.addWidget(self.status, 1)
+        self.selection = QLabel()
+        bottom.addWidget(self.selection)
         bottom.addWidget(QLabel("지명 © OpenStreetMap"))
         self.stop = button("중지", lambda: STATUS.update(cancel=True), bottom)
         self.stop.hide()
@@ -520,6 +637,8 @@ class Window(QMainWindow):
         month, group = self.month.currentData(), self.group()
         self.month.blockSignals(True)
         self.month.clear()
+        if ITEMS:
+            self.month.addItem(f"전체 기간  ({len(ITEMS)}개)", "")
         for m in sorted({i["month"] for i in ITEMS.values()}, reverse=True):
             rows = [i for i in ITEMS.values() if i["month"] == m]
             left = sum(not i["done"] for i in rows)
@@ -539,7 +658,7 @@ class Window(QMainWindow):
 
     def month_rows(self):
         month = self.month.currentData()
-        return sorted(((k, i) for k, i in ITEMS.items() if i["month"] == month),
+        return sorted(((k, i) for k, i in ITEMS.items() if not month or i["month"] == month),
                       key=lambda r: (r[1]["date"], r[0]))
 
     def show_groups(self, _=None, keep=None):
@@ -571,13 +690,20 @@ class Window(QMainWindow):
         for key, item in self.month_rows():
             if group not in (ALL, item["group"]):
                 continue
-            mark = ("▶ " if item["path"].suffix.lower() in VIDEO else "") + ("✔ " if item["done"] else "")
-            cell = QListWidgetItem(QIcon(blank), mark + item["date"][5:16].replace("T", " "))
+            when = item["date"][:10] if not self.month.currentData() else item["date"][5:16].replace("T", " ")
+            cell = QListWidgetItem(QIcon(blank), when)
+            cell.setData(DONE, item["done"])
+            cell.setData(MOVIE, item["path"].suffix.lower() in VIDEO)
             cell.setData(Qt.UserRole, key)
             cell.setToolTip(f"{item['path']}\n{item['group']}")
             self.thumbs.addItem(cell)
             self.cells[key] = cell
             self.pool.start(ThumbTask(self.signals, self.generation, key, item))
+        self.show_selection()
+
+    def show_selection(self):
+        n = len(self.thumbs.selectedItems())
+        self.selection.setText(f"{n}개 선택" if n else "")
 
     def set_icon(self, generation, key, image):
         if generation == self.generation and key in self.cells:
@@ -655,13 +781,37 @@ class Window(QMainWindow):
         name = self.name.currentText().strip()
         if not keys or not name:
             return QMessageBox.information(
-                self, "사진 정리", "사진을 선택(Ctrl+A: 전체)하고 그룹 이름을 입력하세요.")
+                self, "사진 정리", "사진을 눌러 선택하고 그룹 이름을 입력하세요.")
         self.apply(lambda: assign(keys, name))
 
-    def backup_month(self):
-        rows = [i for _, i in self.month_rows() if not i["done"]]
+    def rename_selected(self, *_):
+        old = self.group()
+        if old in (None, ALL):
+            return QMessageBox.information(self, "사진 정리", "왼쪽 목록에서 바꿀 장소를 선택하세요.")
+        new, ok = QInputDialog.getText(
+            self, "장소 이름 변경", f"'{old}'의 모든 기간 사진을 옮길 새 이름", text=old)
+        if not ok or new.strip() in ("", old):
+            return
+
+        def rename():
+            name = rename_group(old, new)
+            self.groups.blockSignals(True)
+            for n in range(self.groups.count()):  # 새 이름이 선택된 채로 남게 한다
+                cell = self.groups.item(n)
+                if cell.data(Qt.UserRole) == old:
+                    cell.setData(Qt.UserRole, name)
+            self.groups.blockSignals(False)
+
+        self.apply(rename)
+
+    def backup_selected(self):
+        picked = [ITEMS[c.data(Qt.UserRole)] for c in self.thumbs.selectedItems()]
+        rows = [i for i in picked if not i["done"]]
+        if not picked:
+            return QMessageBox.information(
+                self, "사진 정리", "백업할 사진을 눌러 선택하세요. '전체 선택' 후 뺄 사진만 다시 눌러도 됩니다.")
         if rows and QMessageBox.question(
-                self, "사진 정리", f"{len(rows)}개를 현재 그룹명 폴더로 옮길까요?") == QMessageBox.Yes:
+                self, "사진 정리", f"{len(rows)}개를 장소 폴더로 옮길까요?") == QMessageBox.Yes:
             self.apply(lambda: [move(i, i["group"]) for i in rows])
 
     def open_map(self):

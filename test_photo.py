@@ -9,9 +9,9 @@ with tempfile.TemporaryDirectory() as d:
     photo.INBOX, photo.BACKUP = Path(d, "in"), Path(d, "out")
     photo.INBOX.mkdir()
 
-    def make(name, gps=True, color="red"):
+    def make(name, gps=True, color="red", when="2026:05:03 10:00:00"):
         exif = Image.Exif()
-        exif.get_ifd(0x8769)[36867] = "2026:05:03 10:00:00"
+        exif.get_ifd(0x8769)[36867] = when
         if gps:
             g = exif.get_ifd(0x8825)
             g[1], g[2], g[3], g[4] = "N", (37.0, 33.0, 59.0), "E", (126.0, 58.0, 41.0)
@@ -30,8 +30,8 @@ with tempfile.TemporaryDirectory() as d:
 
     photo.assign([by["a.jpg"][0]], "서울시청")
     photo.assign([by["c.jpg"][0]], "집/..")
-    assert (photo.BACKUP / "2026-05/서울시청/a.jpg").exists()
-    assert (photo.BACKUP / "2026-05/집_/c.jpg").exists()
+    assert (photo.BACKUP / "서울시청/a.jpg").exists()
+    assert (photo.BACKUP / "집_/c.jpg").exists()
     photo.scan()  # 같은 장소의 남은 사진은 새 이름을 따라간다
     assert {i["group"] for i in photo.ITEMS.values() if i["path"].name == "b.heic"} == {"서울시청"}
 
@@ -39,26 +39,39 @@ with tempfile.TemporaryDirectory() as d:
     photo.scan()
     new = [k for k, i in photo.ITEMS.items() if not i["done"] and i["path"].name == "a.jpg"]
     photo.assign(new, "서울시청")
-    assert (photo.BACKUP / "2026-05/서울시청/a_1.jpg").exists()
+    assert (photo.BACKUP / "서울시청/a_1.jpg").exists()
 
     app = photo.dark_app()
     w = photo.Window()
     w.refresh()
-    assert w.month.currentData() == "2026-05"
+    assert w.month.currentData() == ""  # 전체 기간
     assert w.groups.count() == 3 and w.thumbs.count() == 4  # 전체, 서울시청, 집_
+    # 타일을 누를 때마다 선택이 켜지고 꺼진다
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    w.show()
+    app.processEvents()
+    spot = lambda n: w.thumbs.visualItemRect(w.thumbs.item(n)).center()
+    def click(n):
+        QTest.mouseClick(w.thumbs.viewport(), Qt.LeftButton, pos=spot(n))
+        QTest.qWait(500)  # 더블클릭으로 묶이지 않게
+    click(0), click(1)
+    assert len(w.thumbs.selectedItems()) == 2 and w.selection.text() == "2개 선택"
+    click(0)
+    assert [w.thumbs.item(n).isSelected() for n in (0, 1)] == [False, True]
+    QTest.mouseDClick(w.thumbs.viewport(), Qt.LeftButton, pos=spot(2))
+    if os.environ.get("SHOT"):
+        for _ in range(20):
+            w.pool.waitForDone()
+            app.processEvents()
+        w.grab().save(os.environ["SHOT"])
     w.thumbs.selectAll()
     w.name.setCurrentText("여행")
     w.assign_selected()  # 썸네일 로딩 중에 옮겨도 안전해야 한다
-    assert len(list((photo.BACKUP / "2026-05/여행").iterdir())) == 4
+    assert len(list((photo.BACKUP / "여행").iterdir())) == 4
     w.pool.waitForDone()
     app.processEvents()
     assert w.thumbs.count() == 4
-    if os.environ.get("SHOT"):
-        w.show()
-        for _ in range(20):
-            app.processEvents()
-            w.pool.waitForDone()
-        w.grab().save(os.environ["SHOT"])
     w.timer.stop()
 
     # 가져오기: 일반 폴더를 아이폰 저장소처럼 사용
@@ -106,6 +119,53 @@ with tempfile.TemporaryDirectory() as d:
     photo.move(next(iter(photo.ITEMS.values())), next(iter(photo.ITEMS.values()))["group"])
     photo.place_name = lambda gps: "서울 중구 태평로"
     photo.scan()
-    assert (photo.BACKUP / "2026-05/서울 중구 태평로/g.jpg").exists()
-    assert [p.name for p in (photo.BACKUP / "2026-05").iterdir()] == ["서울 중구 태평로"]
+    assert (photo.BACKUP / "서울 중구 태평로/g.jpg").exists()
+    assert [p.name for p in photo.BACKUP.iterdir() if p.is_dir() and p.name != ".thumbs"] == ["서울 중구 태평로"]
+
+    # 기간이 달라도 같은 장소는 한 폴더, 예전 월\장소 구조는 합친다
+    photo.place_name = lambda gps: None
+    photo.INBOX, photo.BACKUP = Path(d, "in3"), Path(d, "out3")
+    photo.INBOX.mkdir()
+    make("may.jpg")
+    make("jan.jpg", when="2025:01:10 09:00:00")
+    for month, name in (("2026-05", "may.jpg"), ("2025-01", "jan.jpg")):
+        old = photo.BACKUP / month / "우리집"
+        old.mkdir(parents=True)
+        (photo.INBOX / name).replace(old / name)
+    photo.scan()
+    assert sorted(p.name for p in (photo.BACKUP / "우리집").iterdir()) == ["jan.jpg", "may.jpg"]
+    assert not (photo.BACKUP / "2026-05").exists() and not (photo.BACKUP / "2025-01").exists()
+    assert {i["month"] for i in photo.ITEMS.values()} == {"2025-01", "2026-05"}
+
+    # 장소 이름 변경: 전 기간 사진이 옮겨지고, 다음 사진도 새 이름을 따른다
+    from PySide6.QtWidgets import QInputDialog
+    photo.save_json("places.json", [{"name": "우리집", "gps": list(next(iter(photo.ITEMS.values()))["gps"])}])
+    w.refresh()
+    w.groups.setCurrentRow(1)
+    assert w.group() == "우리집"
+    QInputDialog.getText = lambda *a, **k: ("본가", True)
+    w.rename_selected()
+    assert w.group() == "본가" and w.thumbs.count() == 2
+    assert sorted(p.name for p in (photo.BACKUP / "본가").iterdir()) == ["jan.jpg", "may.jpg"]
+    assert not (photo.BACKUP / "우리집").exists()
+    make("new.jpg", color="green")
+    photo.scan()
+    assert {i["group"] for i in photo.ITEMS.values()} == {"본가"}
+
+    # 선택한 사진만 백업된다
+    from PySide6.QtWidgets import QMessageBox
+    QMessageBox.question = lambda *a, **k: QMessageBox.Yes
+    photo.INBOX, photo.BACKUP = Path(d, "in4"), Path(d, "out4")
+    photo.INBOX.mkdir()
+    make("keep.jpg")
+    make("skip.jpg", color="green")
+    photo.scan()
+    w.refresh()
+    w.thumbs.selectAll()
+    next(c for c in (w.thumbs.item(n) for n in range(w.thumbs.count()))
+         if photo.ITEMS[c.data(Qt.UserRole)]["path"].name == "skip.jpg").setSelected(False)
+    w.backup_selected()
+    assert [p.name for p in photo.INBOX.iterdir()] == ["skip.jpg"]
+    assert [p.name for p in photo.BACKUP.rglob("*.jpg") if ".thumbs" not in p.parts] == ["keep.jpg"]
+    w.pool.waitForDone()
 print("OK")
