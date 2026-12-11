@@ -110,6 +110,9 @@ with tempfile.TemporaryDirectory() as d:
     count, _, failed = photo.import_files(storage, "2026-05", "2026-05")
     assert failed == ["202605_a/IMG_3.jpg"] and (photo.INBOX / "202605_a/IMG_4.jpg").exists()
     photo.copy_file = real
+    assert photo.load_json("failed.json", []) == ["202605_a/IMG_3.jpg"]
+    assert photo.import_files(storage, "2026-05", "2026-05")[0] == 1  # 다시 시도해 성공하면 목록에서 뺀다
+    assert photo.load_json("failed.json", []) == []
 
     # 좌표 이름 폴더는 지명으로 바뀐다
     photo.INBOX, photo.BACKUP = Path(d, "in2"), Path(d, "out2")
@@ -168,4 +171,23 @@ with tempfile.TemporaryDirectory() as d:
     assert [p.name for p in photo.INBOX.iterdir()] == ["skip.jpg"]
     assert [p.name for p in photo.BACKUP.rglob("*.jpg") if ".thumbs" not in p.parts] == ["keep.jpg"]
     w.pool.waitForDone()
+
+    # 라이브러리 지정: 남의 사진이 있는 폴더는 거절, 빈 폴더는 안에 가져오기 폴더를 둔다
+    other = Path(d, "other")
+    other.mkdir()
+    (other / "mine.jpg").write_bytes(b"x")
+    try:
+        photo.set_library(other)
+        raise AssertionError("거절해야 함")
+    except ValueError:
+        pass
+    photo.set_library(Path(d, "lib"))
+    assert photo.INBOX == photo.BACKUP / "_가져오기"
+    photo.INBOX.mkdir()
+    make("n.jpg", gps=False)  # 가져오기 바로 아래 파일도 미백업
+    (photo.BACKUP / ".iphone_staging").mkdir()
+    (photo.BACKUP / ".iphone_staging" / "half.jpg").write_bytes(b"x")
+    photo.scan()
+    assert [(i["path"].name, i["done"]) for i in photo.ITEMS.values()] == [("n.jpg", False)]
+    photo.set_library(photo.BACKUP)  # 다시 선택 가능
 print("OK")

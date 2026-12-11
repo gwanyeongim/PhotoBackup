@@ -11,11 +11,11 @@ import urllib.request
 import imageio_ffmpeg
 import pythoncom, win32com.client
 from win32com.shell import shell
-from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QIcon, QImage, QKeySequence, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap, QShortcut)
-from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QInputDialog, QLabel, QListView, QListWidget,
-                               QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSplitter,
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QListView, QListWidget,
+                               QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSplitter,
                                QStyle, QStyledItemDelegate,
                                QVBoxLayout, QWidget)
 from PIL import Image, ImageOps
@@ -28,7 +28,7 @@ VIDEO = {".mov", ".mp4", ".m4v"}
 NOWHERE = "위치없음"
 RADIUS_KM = 1.0  # 이 거리 안이면 같은 장소
 NOWINDOW = subprocess.CREATE_NO_WINDOW
-STATUS = {"busy": False, "text": "", "error": "", "cancel": False, "result": None}
+STATUS = {"busy": False, "text": "", "error": "", "cancel": False, "result": None, "step": 0, "total": 0}
 
 PICTURES = Path.home() / "Pictures"
 INBOX = PICTURES / "iPhone_가져오기"
@@ -82,6 +82,29 @@ def read_meta(path):
     if gps and (gps == (0, 0) or any(math.isnan(x) for x in gps)):
         gps = None
     return date or datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds"), gps
+
+
+def media_files(root):
+    """root 아래의 사진/동영상. 점(.)으로 시작하는 작업 폴더(썸네일, 복사 중)는 뺀다."""
+    return [p for p in root.rglob("*")
+            if p.suffix.lower() in PHOTO | VIDEO
+            and not any(part.startswith(".") for part in p.relative_to(root).parts[:-1]) and p.is_file()]
+
+
+def library_files():
+    return list(dict.fromkeys(media_files(BACKUP) + media_files(INBOX)))  # 가져오기가 안쪽이면 중복 제거
+
+
+def set_library(folder):
+    """folder 를 라이브러리로 쓴다. 남의 사진을 옮기지 않도록 빈 폴더나 기존 라이브러리만 받는다."""
+    global BACKUP, INBOX
+    folder = Path(folder).resolve()
+    if folder.exists() and any(folder.iterdir()) and not (folder / "cache.json").exists():
+        raise ValueError("비어 있는 폴더나 이전에 쓰던 라이브러리 폴더를 선택하세요.")
+    folder.mkdir(parents=True, exist_ok=True)
+    BACKUP, INBOX = folder, folder / "_가져오기"
+    if not (folder / "cache.json").exists():
+        save_json("cache.json", {})
 
 
 def load_json(name, default):
@@ -152,8 +175,7 @@ def scan():
     BACKUP.mkdir(parents=True, exist_ok=True)
     cache, places = load_json("cache.json", {}), load_json("places.json", [])
     ITEMS.clear()
-    files = [p for root in (INBOX, BACKUP) for p in root.rglob("*")
-             if p.suffix.lower() in PHOTO | VIDEO and ".thumbs" not in p.parts and p.is_file()]
+    files = library_files()
     for n, p in enumerate(files, 1):
         st = p.stat()
         key = hashlib.sha1(f"{p.name}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()
@@ -162,7 +184,7 @@ def scan():
         if key.rstrip("x") not in cache:
             cache[key.rstrip("x")] = read_meta(p)
         date, gps = cache[key.rstrip("x")]
-        parts = p.relative_to(BACKUP).parts if p.is_relative_to(BACKUP) else ()
+        parts = p.relative_to(BACKUP).parts if p.is_relative_to(BACKUP) and not p.is_relative_to(INBOX) else ()
         old_layout = len(parts) == 3 and re.fullmatch(r"\d{4}-\d{2}", parts[0])
         done = len(parts) == 2 or bool(old_layout)
         group = p.parent.name if done else (place_for(gps, places)["name"] if gps else NOWHERE)
@@ -244,6 +266,8 @@ def copy_file(shell, item, name, size, stage):
     target.unlink(missing_ok=True)
     shell.NameSpace(str(stage)).CopyHere(item, 0x14)
     last, since = -1, time.time()
+    text = STATUS["text"]
+    first = 5 + size / 10_000_000  # 0바이트인 채 기다릴 시간: 작은 파일은 보통 1초 안에 온다
     while True:
         pythoncom.PumpWaitingMessages()
         now = target.stat().st_size if target.exists() else 0
@@ -251,9 +275,11 @@ def copy_file(shell, item, name, size, stage):
             return target
         if now != last:
             last, since = now, time.time()
-        elif time.time() - since > 60:
+        elif time.time() - since > (60 if now else first):
             raise RuntimeError(f"{name} 복사가 멈췄습니다 ({now}/{size} 바이트). 아이폰 연결과 "
                                "'설정 > 앱 > 사진 > 원본 유지'를 확인하세요.")
+        if (waited := time.time() - since) > 3:
+            STATUS["text"] = f"{text} - 아이폰 응답 대기 {waited:.0f}초"
         time.sleep(0.1)
 
 
@@ -274,13 +300,11 @@ def phone_files(storage, start="", end=""):
 def find_deletable(storage, start="", end=""):
     """PC 에 이름과 크기가 같은 파일이 있는 아이폰 파일만 고른다. (삭제대상, PC에 없는 수)"""
     have = {}
-    for root in (INBOX, BACKUP):
-        for p in root.rglob("*"):
-            if ".thumbs" not in p.parts and p.suffix.lower() in PHOTO | VIDEO and p.is_file():
-                size = p.stat().st_size
-                # 가져올 때 이름이 겹치면 _1 을 붙였으므로 원래 이름으로도 등록
-                for name in {p.name, re.sub(r"_\d+(?=\.\w+$)", "", p.name)}:
-                    have.setdefault((name.lower(), size), set()).add(p)
+    for p in library_files():
+        size = p.stat().st_size
+        # 가져올 때 이름이 겹치면 _1 을 붙였으므로 원래 이름으로도 등록
+        for name in {p.name, re.sub(r"_\d+(?=\.\w+$)", "", p.name)}:
+            have.setdefault((name.lower(), size), set()).add(p)
     targets, missing, used = [], 0, set()
     for label, name, item in phone_files(storage, start, end):
         if STATUS["cancel"]:
@@ -316,7 +340,12 @@ def import_files(storage, start="", end=""):
     done = set(load_json("imported.json", []))
     count = skipped = streak = 0
     failed = []
-    for label, name, item in phone_files(storage, start, end):
+    STATUS["text"] = "아이폰 파일 목록을 읽는 중"
+    bad = set(load_json("failed.json", []))  # 지난번에 안 온 파일은 맨 뒤에서 다시 시도
+    files = sorted(phone_files(storage, start, end), key=lambda f: f"{f[0]}/{f[1]}" in bad)
+    STATUS["total"] = len(files)
+    for step, (label, name, item) in enumerate(files):
+            STATUS["step"] = step
             if STATUS["cancel"]:
                 return count, skipped, failed
             size = int(item.ExtendedProperty("System.Size"))
@@ -330,6 +359,8 @@ def import_files(storage, start="", end=""):
                 copied = copy_file(shell, item, name, size, stage)
             except RuntimeError as e:
                 failed.append(f"{label}/{name}")
+                bad.add(f"{label}/{name}")
+                save_json("failed.json", sorted(bad))
                 streak += 1
                 if streak >= 10:  # 연결이 끊긴 경우까지 계속 기다리지 않는다
                     raise RuntimeError(f"10개 연속 실패해 중단했습니다. {e}")
@@ -342,6 +373,9 @@ def import_files(storage, start="", end=""):
             shutil.move(copied, dst)
             count += 1
             done.add(key)
+            if f"{label}/{name}" in bad:
+                bad.remove(f"{label}/{name}")
+                save_json("failed.json", sorted(bad))
             save_json("imported.json", sorted(done))
     return count, skipped, failed
 
@@ -350,7 +384,7 @@ def run_job(fn):
     """오래 걸리는 작업을 뒤에서 돌린다. 화면은 STATUS 를 보여준다."""
     if STATUS["busy"]:
         return
-    STATUS.update(busy=True, text="준비 중", error="", cancel=False, result=None)
+    STATUS.update(busy=True, text="준비 중", error="", cancel=False, result=None, step=0, total=0)
 
     def work():
         pythoncom.CoInitialize()
@@ -550,6 +584,9 @@ class Window(QMainWindow):
         button("가져오기", self.import_phone, row)
         button("가져온 파일 아이폰에서 삭제", self.find_on_phone, row)
         row.addStretch()
+        self.library = QLabel(f"라이브러리: {BACKUP}")
+        row.addWidget(self.library)
+        button("폴더 변경", self.choose_library, row)
         outer.addWidget(self.import_bar)
 
         # 정리 줄
@@ -575,6 +612,12 @@ class Window(QMainWindow):
         button("새로고침", lambda: run_job(lambda: None), row)
         row.addStretch()
         outer.addWidget(self.edit_bar)
+
+        self.progress = QProgressBar()
+        self.progress.setMinimumHeight(28)
+        self.progress.setAlignment(Qt.AlignCenter)
+        self.progress.hide()
+        outer.addWidget(self.progress)
 
         split = QSplitter()
         self.groups = QListWidget()
@@ -612,6 +655,11 @@ class Window(QMainWindow):
         busy = STATUS["busy"]
         if busy:
             self.status.setText(STATUS["text"])
+            total = STATUS["total"]
+            self.progress.setRange(0, total or 1)
+            self.progress.setValue(STATUS["step"])
+            self.progress.setFormat(f"{STATUS['step']}/{total}  {STATUS['text']}" if total else STATUS["text"])
+        self.progress.setVisible(busy)
         if busy != self.was_busy:
             self.was_busy = busy
             self.import_bar.setEnabled(not busy)
@@ -784,6 +832,20 @@ class Window(QMainWindow):
                 self, "사진 정리", "사진을 눌러 선택하고 그룹 이름을 입력하세요.")
         self.apply(lambda: assign(keys, name))
 
+    def choose_library(self):
+        folder = QFileDialog.getExistingDirectory(self, "라이브러리 폴더 선택", str(BACKUP))
+        if not folder or Path(folder).resolve() == BACKUP:
+            return
+        self.halt_thumbs()
+        try:
+            set_library(folder)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "사진 정리", str(e))
+            return self.refresh()
+        QSettings("photo-organizer", "photo-organizer").setValue("library", str(BACKUP))
+        self.library.setText(f"라이브러리: {BACKUP}")
+        self.start_job(lambda: None)
+
     def rename_selected(self, *_):
         old = self.group()
         if old in (None, ALL):
@@ -831,6 +893,8 @@ def dark_app():
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setStyle("Fusion")
     app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
+    # exe 안에서는 아이콘이 임시 폴더(_MEIPASS)에 풀린다
+    app.setWindowIcon(QIcon(str(Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "icon.ico")))
     return app
 
 
@@ -838,6 +902,12 @@ if __name__ == "__main__":
     if len(sys.argv) > 2:
         INBOX, BACKUP = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     app = dark_app()
+    saved = QSettings("photo-organizer", "photo-organizer").value("library")
+    if saved and len(sys.argv) <= 2:
+        if Path(saved).is_dir():
+            set_library(saved)
+        else:
+            QMessageBox.warning(None, "사진 정리", f"라이브러리 폴더가 없습니다: {saved}\n기본 폴더를 사용합니다.")
     window = Window()
     window.show()
     run_job(lambda: None)
