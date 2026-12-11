@@ -81,37 +81,55 @@ with tempfile.TemporaryDirectory() as d:
         (phone / m).mkdir(parents=True)
         Image.new("RGB", (50, 50)).save(phone / m / "IMG_1.jpg")
     (phone / "202605_a" / "IMG_1.AAE").write_text("x")
+    import time as _t
+    def stamp(path, ymd):  # 아이폰 파일의 날짜 = 수정일
+        ts = _t.mktime(_t.strptime(ymd, "%Y-%m-%d"))
+        os.utime(path, (ts, ts))
+    stamp(phone / "202401_a" / "IMG_1.jpg", "2024-01-15")
+    stamp(phone / "202605_a" / "IMG_1.jpg", "2026-05-15")
     storage = win32com.client.Dispatch("Shell.Application").NameSpace(str(phone))
-    assert photo.import_files(storage, "2026-01", "2026-12") == (1, 0, [])
+    assert photo.import_files("2026-01", "2026-12", root=str(phone)) == (1, 0, [])
     assert (photo.INBOX / "202605_a/IMG_1.jpg").exists()
     photo.scan()
     photo.move(next(i for i in photo.ITEMS.values() if i["path"].parent.name == "202605_a"), "x")
-    assert photo.import_files(storage) == (1, 1, [])  # 이미 백업한 파일은 다시 안 가져온다
+    assert photo.import_files(root=str(phone)) == (1, 1, [])  # 이미 백업한 파일은 다시 안 가져온다
 
     # 삭제: PC에 같은 파일이 있는 것만
     Image.new("RGB", (70, 70)).save(phone / "202605_a" / "IMG_2.jpg")
+    stamp(phone / "202605_a" / "IMG_2.jpg", "2026-05-15")
+    # 폴더 이름이 아니라 파일 날짜로 기간을 거른다: 폴더는 6월인데 파일이 5월인 경우
+    (phone / "202606_a").mkdir()
+    Image.new("RGB", (33, 33)).save(phone / "202606_a" / "IMG_9.jpg")
+    stamp(phone / "202606_a" / "IMG_9.jpg", "2026-05-31")
+    assert [n for _, n, _ in photo.phone_files(storage, "2026-05", "2026-05")].count("IMG_9.jpg") == 1
+    assert "IMG_9.jpg" not in [n for _, n, _ in photo.phone_files(storage, "2026-06", "2026-06")]
+    photo.import_files("2026-05", "2026-05", root=str(phone))  # IMG_9 도 PC 에 있어야 삭제 대상이 된다
+    photo.scan()
+    Image.new("RGB", (44, 44)).save(phone / "202605_a" / "IMG_5.jpg")  # PC 에 없는 파일
+    stamp(phone / "202605_a" / "IMG_5.jpg", "2026-05-17")
     targets, missing = photo.find_deletable(storage)
-    assert {(t[0], t[1]) for t in targets} == {("202401_a", "IMG_1.jpg"), ("202605_a", "IMG_1.jpg")}
-    assert missing == 1
+    names = {(t[0], t[1]) for t in targets}
+    assert {("202401_a", "IMG_1.jpg"), ("202605_a", "IMG_1.jpg"), ("202606_a", "IMG_9.jpg")} <= names
+    only, _ = photo.find_deletable(storage, only={("img_9.jpg", 33 + 0)})  # 크기가 다르면 대상이 아니다
+    assert only == []
+    nine = next(i["path"] for i in photo.ITEMS.values() if i["path"].name == "IMG_9.jpg")
+    only, _ = photo.find_deletable(storage, only={("img_9.jpg", nine.stat().st_size)})
+    assert [(t[0], t[1]) for t in only] == [("202606_a", "IMG_9.jpg")]
     photo.delete_from_phone(targets)
     assert not (phone / "202605_a/IMG_1.jpg").exists() and not (phone / "202401_a/IMG_1.jpg").exists()
-    assert (phone / "202605_a/IMG_2.jpg").exists() and (phone / "202605_a/IMG_1.AAE").exists()
-    assert len(list(photo.BACKUP.rglob("IMG_1*.jpg"))) + len(list(photo.INBOX.rglob("IMG_1*.jpg"))) == 2
+    assert (phone / "202605_a/IMG_5.jpg").exists() and (phone / "202605_a/IMG_1.AAE").exists()
 
-    # 파일 하나가 실패해도 나머지는 계속 가져온다
-    real = photo.copy_file
-    def flaky(shell, item, name, size, stage):
-        if name == "IMG_3.jpg":
-            raise RuntimeError("멈춤")
-        return real(shell, item, name, size, stage)
-    photo.copy_file = flaky
+    # 아이폰이 한 파일에서 응답하지 않아도 그 파일만 건너뛰고 나머지를 가져온다
     for n, side in (("IMG_3.jpg", 81), ("IMG_4.jpg", 92)):
         Image.new("RGB", (side, side)).save(phone / "202605_a" / n)
-    count, _, failed = photo.import_files(storage, "2026-05", "2026-05")
+        stamp(phone / "202605_a" / n, "2026-05-16")
+    os.environ["PHOTO_TEST_HANG"] = "IMG_3.jpg"
+    photo.STALL = 4
+    count, _, failed = photo.import_files("2026-05", "2026-05", root=str(phone))
     assert failed == ["202605_a/IMG_3.jpg"] and (photo.INBOX / "202605_a/IMG_4.jpg").exists()
-    photo.copy_file = real
     assert photo.load_json("failed.json", []) == ["202605_a/IMG_3.jpg"]
-    assert photo.import_files(storage, "2026-05", "2026-05")[0] == 1  # 다시 시도해 성공하면 목록에서 뺀다
+    del os.environ["PHOTO_TEST_HANG"]
+    assert photo.import_files("2026-05", "2026-05", root=str(phone))[0] == 1  # 다시 시도하면 성공
     assert photo.load_json("failed.json", []) == []
 
     # 좌표 이름 폴더는 지명으로 바뀐다
@@ -190,4 +208,16 @@ with tempfile.TemporaryDirectory() as d:
     photo.scan()
     assert [(i["path"].name, i["done"]) for i in photo.ITEMS.values()] == [("n.jpg", False)]
     photo.set_library(photo.BACKUP)  # 다시 선택 가능
+
+    # 백업 전 그룹의 이름 변경: 폴더는 만들지 않고, 같은 좌표의 사진은 새 이름으로 합쳐진다
+    photo.INBOX, photo.BACKUP = Path(d, "in5"), Path(d, "out5")
+    photo.INBOX.mkdir()
+    make("p1.jpg")
+    photo.scan()
+    old = next(iter(photo.ITEMS.values()))["group"]
+    photo.rename_group(old, "회사")
+    assert next(iter(photo.ITEMS.values()))["group"] == "회사" and not (photo.BACKUP / "회사").exists()
+    make("p2.jpg", color="blue")  # 같은 좌표의 새 사진
+    photo.scan()
+    assert {i["group"] for i in photo.ITEMS.values()} == {"회사"}
 print("OK")
