@@ -553,7 +553,7 @@ def button(text, slot, layout):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("사진 정리")
+        self.setWindowTitle("Photo Backup Organizer")
         self.resize(1200, 800)
         self.pool = QThreadPool()
         self.pool.setMaxThreadCount(4)
