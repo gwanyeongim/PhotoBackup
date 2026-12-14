@@ -84,6 +84,11 @@ pub fn photo_key(folder: &str, name: &str) -> (String, String) {
     (folder.to_string(), key)
 }
 
+/// 아이폰에서는 한 장인 원본과 편집본(IMG_1.JPG, IMG_E1.JPG)인가. 번호는 돌려 쓰이므로 촬영시각도 본다.
+pub fn same_shot(a: &Photo, b: &Photo) -> bool {
+    a.taken == b.taken && photo_key("", &a.orig) == photo_key("", &b.orig)
+}
+
 pub fn km(a: (f64, f64), b: (f64, f64)) -> f64 {
     let (la1, lo1, la2, lo2) = (a.0.to_radians(), a.1.to_radians(), b.0.to_radians(), b.1.to_radians());
     let h = ((la2 - la1) / 2.0).sin().powi(2) + la1.cos() * la2.cos() * ((lo2 - lo1) / 2.0).sin().powi(2);
@@ -427,6 +432,10 @@ mod tests {
         let photos = lib.photos().unwrap();
         assert!(photos.iter().all(|p| p.place == "회사"));
         assert_eq!(photos.iter().filter(|p| p.duplicate).count(), 1);
+        let shot = |orig: &str, taken: &str| Photo { orig: orig.into(), taken: taken.into(), ..photos[0].clone() };
+        assert!(same_shot(&shot("img_5.jpg", "t"), &shot("img_e5.jpg", "t")));
+        assert!(!same_shot(&shot("img_5.jpg", "t"), &shot("img_6.jpg", "t")));
+        assert!(!same_shot(&shot("img_5.jpg", "t"), &shot("img_5.jpg", "u")));
         assert!(lib.has("202605_a", "IMG_1.MOV", photos.iter().find(|p| p.backed).unwrap().size).unwrap());
         assert_eq!(lib.backup(&photos.iter().map(|p| p.id).collect::<Vec<_>>()).unwrap(), (1, 1));
         drop(lib);

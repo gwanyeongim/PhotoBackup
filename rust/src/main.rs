@@ -556,11 +556,13 @@ impl App {
                 let total: usize = counts.values().sum();
                 if ui.selectable_label(self.place.is_none(), format!("모든 장소  ({total})")).clicked() {
                     self.place = None;
+                    self.selected.clear();
                 }
                 for (name, n) in counts {
                     let r = ui.selectable_label(self.place.as_ref() == Some(&name), format!("{name}  ({n})"));
                     if r.clicked() {
                         self.place = Some(name.clone());
+                        self.selected.clear();
                     }
                     if r.double_clicked() {
                         self.rename = Some((name.clone(), name.clone()));
@@ -621,6 +623,7 @@ impl App {
                 }
                 if ui.add_enabled(has, accent_button("선택한 사진 백업", ACCENT)).clicked() {
                     self.run(Job::Backup(ids.clone(), self.erase_after));
+                    self.selected.clear();
                 }
                 ui.radio_value(&mut self.erase_after, true, "백업 후 아이폰에서 삭제");
                 ui.radio_value(&mut self.erase_after, false, "아이폰에 두기");
@@ -702,8 +705,17 @@ impl App {
         if media::is_video(&p.path) {
             badge(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP, "▶ 동영상", Color32::from_black_alpha(160));
         }
-        if response.clicked() && !self.selected.remove(&id) {
-            self.selected.insert(id);
+        if response.clicked() {
+            // 원본과 편집본은 아이폰에서 한 장이므로 함께 켜고 끈다
+            let on = !self.selected.contains(&id);
+            let shot: Vec<i64> = self.photos.iter().filter(|o| library::same_shot(o, p)).map(|o| o.id).collect();
+            for other in shot {
+                if on {
+                    self.selected.insert(other);
+                } else {
+                    self.selected.remove(&other);
+                }
+            }
         }
         if response.secondary_clicked() {
             let _ = std::process::Command::new("explorer").arg(media::windows_path(&self.root.join(&p.path))).spawn();
@@ -736,22 +748,47 @@ impl App {
                 self.rename = Some((old, new));
             }
         } else if self.confirm.is_some() && self.busy == 0 {
-            let (count, kept) = self.confirm.as_ref().map_or((0, 0), |(f, k)| (f.len(), *k));
+            let (files, kept) = self.confirm.as_ref().map(|(f, k)| (f.clone(), *k)).unwrap_or_default();
+            // 지워질 아이폰 파일에 해당하는 사진을 보여 준다
+            let names: HashSet<(String, u64)> = files.iter().map(|f| (f.name.to_ascii_lowercase(), f.size)).collect();
+            let mut seen = HashSet::new();
+            let shown: Vec<(i64, PathBuf)> = self
+                .photos
+                .iter()
+                .filter(|p| names.contains(&(p.orig.clone(), p.size)) && seen.insert((p.orig.clone(), p.size)))
+                .map(|p| (p.id, self.root.join(&p.path)))
+                .collect();
             egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
-                ui.set_width(420.0);
+                ui.set_width(520.0);
                 ui.heading("아이폰에서 삭제");
-                if count == 0 {
+                if files.is_empty() {
                     ui.label("삭제할 파일이 없습니다.");
                 } else {
-                    ui.label(format!("PC에 있는 것이 확인된 사진의 파일 {count}개(편집정보 .AAE 포함)를 삭제합니다.\n되돌릴 수 없습니다."));
+                    ui.label(format!("아래 사진 {}개를 아이폰에서 지웁니다. PC의 파일은 그대로 남습니다.", shown.len()));
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (id, path) in &shown {
+                                if !self.textures.contains_key(id) {
+                                    self.textures.insert(*id, None);
+                                    let _ = self.thumb_req.send((*id, path.clone()));
+                                }
+                                match self.textures.get(id) {
+                                    Some(Some(t)) => ui.add(egui::Image::from_texture(t).fit_to_exact_size(egui::vec2(96.0, 96.0)).corner_radius(8)),
+                                    _ => ui.label(path.file_name().unwrap_or_default().to_string_lossy()),
+                                };
+                            }
+                        });
+                    });
+                    ui.label(RichText::new(format!("아이폰 파일 {}개(편집본, 편집정보 포함) · 되돌릴 수 없습니다.", files.len())).weak());
                 }
                 if kept > 0 {
                     ui.label(format!("일부가 PC에 없는 사진의 파일 {kept}개는 남깁니다."));
                 }
                 ui.horizontal(|ui| {
-                    if count > 0 && ui.add(accent_button("삭제", DANGER)).clicked() {
-                        if let Some((files, _)) = self.confirm.take() {
-                            self.run(Job::Delete(files));
+                    if !files.is_empty() && ui.add(accent_button("삭제", DANGER)).clicked() {
+                        if let Some((targets, _)) = self.confirm.take() {
+                            self.run(Job::Delete(targets));
+                            self.selected.clear();
                         }
                     }
                     if ui.button("닫기").clicked() {
