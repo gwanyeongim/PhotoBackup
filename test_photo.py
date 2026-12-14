@@ -1,4 +1,4 @@
-import os, tempfile
+import os, shutil, tempfile
 from pathlib import Path
 from PIL import Image
 import photo
@@ -117,7 +117,7 @@ with tempfile.TemporaryDirectory() as d:
     assert [(t[0], t[1]) for t in only] == [("202606_a", "IMG_9.jpg")]
     photo.delete_from_phone(targets)
     assert not (phone / "202605_a/IMG_1.jpg").exists() and not (phone / "202401_a/IMG_1.jpg").exists()
-    assert (phone / "202605_a/IMG_5.jpg").exists() and (phone / "202605_a/IMG_1.AAE").exists()
+    assert (phone / "202605_a/IMG_5.jpg").exists() and not (phone / "202605_a/IMG_1.AAE").exists()
 
     # 아이폰이 한 파일에서 응답하지 않아도 그 파일만 건너뛰고 나머지를 가져온다
     for n, side in (("IMG_3.jpg", 81), ("IMG_4.jpg", 92)):
@@ -220,4 +220,80 @@ with tempfile.TemporaryDirectory() as d:
     make("p2.jpg", color="blue")  # 같은 좌표의 새 사진
     photo.scan()
     assert {i["group"] for i in photo.ITEMS.values()} == {"회사"}
+
+    # 선택한 사진만 아이폰에서 삭제한다
+    photo.INBOX, photo.BACKUP = Path(d, "in6"), Path(d, "out6")
+    photo.INBOX.mkdir()
+    phone6 = Path(d, "phone6")
+    (phone6 / "202605_a").mkdir(parents=True)
+    make("sel.jpg")
+    make("other.jpg", color="green")
+    for name in ("sel.jpg", "other.jpg"):
+        shutil.copy2(photo.INBOX / name, phone6 / "202605_a" / name)
+        stamp(phone6 / "202605_a" / name, "2026-05-03")
+    photo.iphone_storage = lambda: win32com.client.Dispatch("Shell.Application").NameSpace(str(phone6))
+    QMessageBox.warning = lambda *a, **k: QMessageBox.Yes
+    QMessageBox.information = lambda *a, **k: None
+    photo.scan()
+    w.refresh()
+    w.thumbs.clearSelection()
+    next(c for c in (w.thumbs.item(n) for n in range(w.thumbs.count()))
+         if photo.ITEMS[c.data(Qt.UserRole)]["path"].name == "sel.jpg").setSelected(True)
+    w.delete_selected()
+    end = _t.time() + 60
+    while (photo.STATUS["busy"] or w.was_busy or w.after) and _t.time() < end:
+        app.processEvents()
+        w.poll()
+        _t.sleep(0.05)
+    assert [p.name for p in (phone6 / "202605_a").iterdir()] == ["other.jpg"]
+    assert (photo.INBOX / "sel.jpg").exists()  # PC 의 사진은 남는다
+    w.pool.waitForDone()
+
+    # 한 번 실패한 파일은 끝에서 다시 시도한다
+    phone7 = Path(d, "phone7")
+    (phone7 / "202605_a").mkdir(parents=True)
+    Image.new("RGB", (40, 40)).save(phone7 / "202605_a" / "IMG_7.jpg")
+    calls, real = [], photo.copy_file
+    def flaky(*args):
+        calls.append(args[2])
+        if len(calls) == 1:
+            raise RuntimeError("일시 실패")
+        return real(*args)
+    photo.copy_file = flaky
+    import contextlib, io, json as _json
+    class Out(io.StringIO):
+        def reconfigure(self, **k):
+            pass
+    out = Out()
+    stage = Path(d, "stage7")
+    stage.mkdir()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(None):
+        photo.phone_worker(dict(start="", end="", root=str(phone7), stage=str(stage), inbox=str(Path(d, "in7")),
+                                done=[], skip=[], bad=[]))
+    photo.copy_file = real
+    kinds = [_json.loads(line)["t"] for line in out.getvalue().splitlines()]
+    assert [k for k in kinds if k != "beat"] == ["list", "file", "fail", "file", "ok", "end"], kinds
+
+    # 작업 프로세스의 Windows 오류창은 스스로 닫힌다
+    import ctypes, threading
+    photo.close_own_dialogs()
+    box = threading.Thread(target=ctypes.windll.user32.MessageBoxW, args=(None, "test", "test", 0), daemon=True)
+    box.start()
+    box.join(10)
+    assert not box.is_alive()
+
+    # 작업 프로세스를 끝낼 때 자식 프로세스까지 끝난다
+    import subprocess, sys as _sys
+    child = "import subprocess,sys,time;p=subprocess.Popen([sys._base_executable,'-c','import time;time.sleep(60)']);print(p.pid,flush=True);time.sleep(60)"
+    proc = subprocess.Popen([_sys._base_executable, "-c", child], stdout=subprocess.PIPE, text=True)
+    grandchild = proc.stdout.readline().strip()
+    photo.kill_tree(proc)
+    _t.sleep(1)
+    listed = subprocess.run(["tasklist", "/FI", f"PID eq {grandchild}"], capture_output=True, text=True,
+                            errors="replace").stdout
+    assert "python" not in listed.lower()
+
+    # 사진 한 장의 파일은 함께 묶인다
+    assert len({photo.photo_key("a", n) for n in ("IMG_1673.JPG", "IMG_E1673.JPG", "IMG_O1673.AAE", "IMG_1673.MOV")}) == 1
+    assert photo.photo_key("a", "IMG_1673.JPG") != photo.photo_key("a", "IMG_1674.JPG")
 print("OK")

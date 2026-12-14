@@ -2,7 +2,7 @@
 
 폴더 구조 자체가 상태다. 가져오기 폴더의 파일을 백업폴더/장소명/ 으로 '이동'한다. 촬영 시기가 달라도 같은 장소는 한 폴더다.
 """
-import hashlib, json, math, os, queue, re, shutil, subprocess, sys, threading, time
+import hashlib, json, math, os, queue, re, shutil, subprocess, sys, threading, time, traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -294,7 +294,7 @@ def shift_month(month, delta):
     return f"{y}-{m + 1:02}"
 
 
-def phone_files(storage, start="", end=""):
+def phone_files(storage, start="", end="", kinds=PHOTO | VIDEO):
     """기간(YYYY-MM) 안의 아이폰 사진/동영상: (폴더명, 파일명, 항목).
     폴더 이름의 월은 촬영월과 다를 수 있어, 앞뒤 한 달의 폴더까지 보고 파일 날짜로 거른다."""
     lo = shift_month(start, -1) if start else ""
@@ -307,7 +307,7 @@ def phone_files(storage, start="", end=""):
             continue
         for item in folder.GetFolder.Items():
             name = item.ExtendedProperty("System.FileName") or item.Name
-            if Path(name).suffix.lower() not in PHOTO | VIDEO:
+            if Path(name).suffix.lower() not in kinds:
                 continue
             if start or end:
                 try:
@@ -319,6 +319,13 @@ def phone_files(storage, start="", end=""):
             yield label, name, item
 
 
+def photo_key(label, name):
+    """IMG_1673.JPG, IMG_E1673.JPG, IMG_O1673.AAE 는 같은 사진이다."""
+    stem = Path(name).stem
+    m = re.match(r"([A-Za-z]+)_[EO]?(\d+)$", stem)
+    return (label, m[1].upper(), m[2]) if m else (label, stem.upper())
+
+
 def find_deletable(storage, start="", end="", only=None):
     """PC 에 이름과 크기가 같은 파일이 있는 아이폰 파일만 고른다. (삭제대상, PC에 없는 수)"""
     have = {}
@@ -327,20 +334,29 @@ def find_deletable(storage, start="", end="", only=None):
         # 가져올 때 이름이 겹치면 _1 을 붙였으므로 원래 이름으로도 등록
         for name in {p.name, re.sub(r"_\d+(?=\.\w+$)", "", p.name)}:
             have.setdefault((name.lower(), size), set()).add(p)
-    targets, missing, used = [], 0, set()
-    for label, name, item in phone_files(storage, start, end):
+    groups = {}  # 사진 한 장 = 원본, 편집본(IMG_E), 라이브 포토 동영상, 편집정보(.AAE)
+    for label, name, item in phone_files(storage, start, end, PHOTO | VIDEO | {".aae"}):
         if STATUS["cancel"]:
             return [], 0
         STATUS["text"] = f"삭제할 수 있는 파일 확인 중: {label}/{name}"
         size = int(item.ExtendedProperty("System.Size"))
-        if only is not None and (name.lower(), size) not in only:
+        groups.setdefault(photo_key(label, name), []).append((label, name, size, item))
+    targets, missing, used = [], 0, set()
+    for files in groups.values():
+        media = [f for f in files if Path(f[1]).suffix.lower() in PHOTO | VIDEO]
+        if not media or (only is not None and not any((n.lower(), size) in only for _, n, size, _ in media)):
             continue
-        free = have.get((name.lower(), size), set()) - used  # PC 파일 하나는 한 번만 인정
-        if free:
-            used.add(free.pop())
-            targets.append((label, name, size, shell.SHGetIDListFromObject(item._oleobj_)))
-        else:
-            missing += 1
+        matched = set()
+        for _, name, size, _ in media:
+            free = have.get((name.lower(), size), set()) - used - matched  # PC 파일 하나는 한 번만 인정
+            if free:
+                matched.add(free.pop())
+        if len(matched) < len(media):  # 묶음 중 하나라도 PC 에 없으면 그 사진은 통째로 남긴다
+            missing += len(media)
+            continue
+        used |= matched
+        targets += [(label, name, size, shell.SHGetIDListFromObject(item._oleobj_))
+                    for label, name, size, item in files]
     return targets, missing
 
 
@@ -355,15 +371,78 @@ def delete_from_phone(targets):
     op.PerformOperations()
 
 
+def close_own_dialogs():
+    """Windows 복사 오류창(아이폰 복사에서는 끄기 옵션이 무시된다)을 0.5초마다 찾아 닫는다.
+    이 프로세스가 띄운 대화상자만 닫으므로 별도 작업 프로세스에서만 쓴다."""
+    import ctypes
+    from ctypes import wintypes
+    user32, mine = ctypes.windll.user32, os.getpid()
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def close(window, _):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+        if pid.value == mine and user32.IsWindowVisible(window):
+            kind = ctypes.create_unicode_buffer(16)
+            user32.GetClassNameW(window, kind, 16)
+            if kind.value == "#32770":  # Windows 표준 대화상자
+                user32.PostMessageW(window, 0x0010, 0, 0)  # WM_CLOSE
+        return True
+
+    def watch():
+        while True:
+            user32.EnumWindows(close, 0)
+            time.sleep(0.5)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+WORKERS = set()  # 실행 중인 작업 프로세스
+
+
+def kill_tree(proc):
+    """작업 프로세스를 자식까지 끝낸다. onefile exe 는 껍데기와 실제 프로세스 둘로 떠서,
+    proc.kill() 만으로는 실제 프로세스가 남아 아이폰을 계속 붙잡는다."""
+    if proc.poll() is None:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=NOWINDOW)
+    proc.kill()
+    WORKERS.discard(proc)
+
+
+def exit_with_parent():
+    """작업 프로세스용: 부모가 사라지면(표준입력이 닫히면) 따라서 끝난다."""
+    def watch():
+        try:
+            while os.read(0, 4096):
+                pass
+        except OSError:
+            return
+        os._exit(0)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def phone_worker(cfg):
     """별도 프로세스에서 아이폰 파일을 stage 로 복사한다. 진행 상황을 JSON 한 줄씩 출력한다.
     Windows 가 아이폰 응답을 못 받아 굳어도 부모가 이 프로세스만 끊으면 된다."""
     sys.stdout.reconfigure(encoding="utf-8")
+    if sys.stderr:
+        sys.stderr.reconfigure(encoding="utf-8")  # 부모가 utf-8 로 읽는다
     shell = win32com.client.Dispatch("Shell.Application")
-    storage = shell.NameSpace(cfg["root"]) if cfg["root"] else iphone_storage()
+    for attempt_no in range(4):  # 연결이 잠깐 끊겨 보이는 경우가 있어 다시 찾는다
+        try:
+            storage = shell.NameSpace(cfg["root"]) if cfg["root"] else iphone_storage()
+            break
+        except RuntimeError:
+            if attempt_no == 3:
+                raise
+            time.sleep(3)
 
     def say(**message):
-        print(json.dumps(message, ensure_ascii=False), flush=True)
+        try:
+            print(json.dumps(message, ensure_ascii=False), flush=True)
+        except OSError:  # 받는 쪽(부모)이 사라졌다
+            os._exit(0)
 
     global PROGRESS
     last_beat = [0.0]
@@ -378,6 +457,19 @@ def phone_worker(cfg):
     done, skip, bad = set(cfg["done"]), set(cfg["skip"]), set(cfg["bad"])
     files = sorted(phone_files(storage, cfg["start"], cfg["end"]), key=lambda f: f"{f[0]}/{f[1]}" in bad)
     say(t="list", n=len(files))
+    def attempt(label, name, item, size):
+        say(t="file", label=label, name=name, size=size)
+        if os.environ.get("PHOTO_TEST_HANG") == name:  # 시험용: 응답 없는 아이폰 흉내
+            time.sleep(3600)
+        try:
+            copied = copy_file(shell, item, name, size, stage)
+        except RuntimeError:
+            say(t="fail")
+            return False
+        say(t="ok", path=str(copied))
+        return True
+
+    again = []
     for label, name, item in files:
         if f"{label}/{name}" in skip:
             continue
@@ -386,15 +478,10 @@ def phone_worker(cfg):
         if f"{label}/{name}|{size}" in done or (dst.exists() and dst.stat().st_size == size):
             say(t="skip")
             continue
-        say(t="file", label=label, name=name, size=size)
-        if os.environ.get("PHOTO_TEST_HANG") == name:  # 시험용: 응답 없는 아이폰 흉내
-            time.sleep(3600)
-        try:
-            copied = copy_file(shell, item, name, size, stage)
-        except RuntimeError:
-            say(t="fail")
-            continue
-        say(t="ok", path=str(copied))
+        if not attempt(label, name, item, size):
+            again.append((label, name, item, size))
+    for failed_file in again:  # 일시적인 실패는 끝에서 한 번 더 받으면 대개 된다
+        attempt(*failed_file)
     say(t="end")
 
 
@@ -413,8 +500,12 @@ def import_files(start="", end="", root=None):
         cfg = dict(start=start, end=end, root=root, stage=str(stage), inbox=str(INBOX),
                    done=sorted(done), skip=sorted(give_up), bad=sorted(bad))
         cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+        env = dict(os.environ)
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # exe 가 자기 자신을 실행할 때 부모의 임시 폴더를 물려받지 않게
         proc = subprocess.Popen(cmd + ["--phone-worker", json.dumps(cfg)], stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, creationflags=NOWINDOW)
+                                stderr=subprocess.STDOUT, stdin=subprocess.PIPE, env=env,
+                                creationflags=NOWINDOW)
+        WORKERS.add(proc)
         lines = queue.Queue()
         threading.Thread(target=lambda: ([lines.put(l) for l in proc.stdout], lines.put(None)), daemon=True).start()
         current, last, ended, noise = None, time.time(), False, []
@@ -425,7 +516,11 @@ def import_files(start="", end="", root=None):
                 except queue.Empty:
                     if STATUS["cancel"]:
                         return count, skipped, failed
-                    if time.time() - last > STALL:
+                    idle = time.time() - last
+                    listing = current is None and not STATUS["total"]
+                    if listing and idle > 3:
+                        STATUS["text"] = f"아이폰 파일 목록을 읽는 중 {idle:.0f}초 (처음에는 1분 가까이 걸릴 수 있습니다)"
+                    if idle > (STALL * 3 if listing else STALL):  # 목록 읽기는 더 오래 기다린다
                         break  # 응답 없음: 프로세스를 끊는다
                     continue
                 if line is None:
@@ -455,6 +550,9 @@ def import_files(start="", end="", root=None):
                     shutil.move(msg["path"], dst)
                     count += 1
                     streak = 0
+                    give_up.add(f"{label}/{name}")  # 프로세스를 다시 띄워도 다시 세지 않는다
+                    if f"{label}/{name}" in failed:  # 재시도에서 성공
+                        failed.remove(f"{label}/{name}")
                     STATUS["step"] += 1
                     done.add(f"{label}/{name}|{size}")
                     save_json("imported.json", sorted(done))
@@ -464,24 +562,25 @@ def import_files(start="", end="", root=None):
                     current = None
                 elif kind == "fail":
                     label, name, size = current
-                    failed.append(f"{label}/{name}")
-                    give_up.add(f"{label}/{name}")
+                    if f"{label}/{name}" not in failed:
+                        failed.append(f"{label}/{name}")
+                        STATUS["step"] += 1
                     bad.add(f"{label}/{name}")
                     save_json("failed.json", sorted(bad))
                     streak += 1
-                    STATUS["step"] += 1
                     current = None
                 elif kind == "end":
                     ended = True
         finally:
-            proc.kill()
+            kill_tree(proc)
         if ended:
             return count, skipped, failed
         if current is None:  # 파일 하나도 시작하기 전: 연결 문제
             raise RuntimeError("아이폰 파일 목록을 읽지 못했습니다. USB를 다시 연결하고 아이폰을 재시작해 보세요. "
                                + " ".join(noise[-3:]))
         label, name, _ = current  # 이 파일에서 멈췄다: 포기하고 나머지를 이어서 가져온다
-        failed.append(f"{label}/{name}")
+        if f"{label}/{name}" not in failed:
+            failed.append(f"{label}/{name}")
         give_up.add(f"{label}/{name}")
         bad.add(f"{label}/{name}")
         save_json("failed.json", sorted(bad))
@@ -491,6 +590,17 @@ def import_files(start="", end="", root=None):
             raise RuntimeError(f"{streak}개 연속으로 아이폰이 응답하지 않아 중단했습니다. "
                                "USB를 다시 연결하고 아이폰을 재시작해 보세요.")
         STATUS["text"] = f"{name} 응답 없음 - 건너뛰고 계속합니다"
+
+
+def log_error():
+    """오류의 전체 내용을 라이브러리의 log.txt 에 남기고 경로를 돌려준다."""
+    path = BACKUP / "log.txt"
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + traceback.format_exc() + chr(10))
+    except OSError:
+        pass
+    return str(path)
 
 
 def run_job(fn):
@@ -508,7 +618,7 @@ def run_job(fn):
                 finally:
                     scan()
         except Exception as e:
-            STATUS["error"] = str(e)
+            STATUS["error"] = f"{e}\n\n자세한 내용: {log_error()}"
         finally:
             STATUS["busy"] = False
             pythoncom.CoUninitialize()
@@ -742,6 +852,8 @@ class Window(QMainWindow):
         self.keep.setChecked(True)
         row.addWidget(self.keep)
         row.addWidget(self.erase)
+        row.addSpacing(30)
+        button("선택한 사진 아이폰에서 삭제", self.delete_selected, row)
         row.addStretch()
         outer.addWidget(self.after_bar)
 
@@ -914,8 +1026,9 @@ class Window(QMainWindow):
             return QMessageBox.information(
                 self, "사진 정리", f"삭제할 파일이 없습니다. (PC에 없는 아이폰 파일 {missing}개)")
         text = (f"기간: {start or '처음부터'} ~ {end or '끝까지'}\n"
-                f"PC에 있는 것이 확인된 {len(targets)}개를 아이폰에서 삭제합니다.\n"
-                f"PC에 없는 {missing}개는 남깁니다.\n\n"
+                f"PC에 있는 것이 확인된 사진의 파일 {len(targets)}개(편집정보 .AAE 포함)를 아이폰에서 삭제합니다.\n"
+                f"일부가 PC에 없는 사진의 파일 {missing}개는 남깁니다.\n\n"
+                "먼저 아이폰의 '설정 > 앱 > 사진 > Mac 또는 PC로 전송'이 '원본 유지'인지 확인하세요.\n"
                 "되돌릴 수 없습니다. '최근 삭제된 항목'에도 남지 않을 수 있습니다.\n"
                 "iCloud 사진을 쓰면 iCloud 에서도 사라질 수 있습니다.")
         if QMessageBox.warning(self, "아이폰에서 삭제", text, QMessageBox.Yes | QMessageBox.No,
@@ -925,7 +1038,8 @@ class Window(QMainWindow):
         def delete():
             delete_from_phone(targets)
             wanted = {(label, name) for label, name, *_ in targets}
-            left = sum((label, name) in wanted for label, name, _ in phone_files(iphone_storage(), start, end))
+            left = sum((label, name) in wanted for label, name, _
+                       in phone_files(iphone_storage(), start, end, PHOTO | VIDEO | {".aae"}))
             return len(targets) - left, left
 
         self.after = self.report_delete
@@ -933,7 +1047,8 @@ class Window(QMainWindow):
 
     def report_delete(self, result):
         deleted, left = result
-        text = f"{deleted}개를 삭제했습니다."
+        text = (f"아이폰 저장소(USB)에서 {deleted}개가 없어진 것을 확인했습니다."
+                " 사진 앱에도 사라졌는지 아이폰에서 확인하세요. 남아 있으면 사진 앱에서 직접 삭제해야 합니다.")
         if left:
             text += (f"\n{left}개는 삭제되지 않았습니다. 아이폰이 PC에서의 삭제를 거부하면"
                      " (iCloud 사진 사용 중 등) 사진 앱에서 직접 삭제하세요.")
@@ -1022,8 +1137,14 @@ class Window(QMainWindow):
         if erase:
             self.erase_from_phone(picked)
 
+    def delete_selected(self):
+        picked = [ITEMS[c.data(Qt.UserRole)] for c in self.thumbs.selectedItems()]
+        if not picked:
+            return QMessageBox.information(self, "사진 정리", "아이폰에서 삭제할 사진을 눌러 선택하세요.")
+        self.erase_from_phone(picked)
+
     def erase_from_phone(self, picked):
-        """방금 백업한 사진과 이름/크기가 같은 아이폰 파일만 삭제 대상으로 찾는다."""
+        """고른 사진과 이름/크기가 같은 아이폰 파일만 삭제 대상으로 찾는다."""
         only = set()
         for item in picked:
             if item["path"].exists():
@@ -1045,6 +1166,8 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         STATUS["cancel"] = True
+        for proc in list(WORKERS):
+            kill_tree(proc)
         self.halt_thumbs()
         super().closeEvent(event)
 
@@ -1061,7 +1184,18 @@ def dark_app():
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "--phone-worker":
         pythoncom.CoInitialize()
+        close_own_dialogs()
+        exit_with_parent()
         phone_worker(json.loads(sys.argv[2]))
+        sys.exit(0)
+    if len(sys.argv) > 4 and sys.argv[1] == "--import-test":  # 점검용: 창 없이 가져오기만 실행
+        set_library(sys.argv[4])
+        try:
+            result = import_files(sys.argv[2], sys.argv[3])
+            report = f"성공 {result[0]} 건너뜀 {result[1]} 실패 {result[2]}"
+        except Exception:
+            report = traceback.format_exc()
+        (BACKUP / "import_test.txt").write_text(report, "utf-8")
         sys.exit(0)
     if len(sys.argv) > 2:
         INBOX, BACKUP = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
