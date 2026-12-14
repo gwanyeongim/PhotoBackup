@@ -13,5 +13,7 @@ d.polygon([(450, 712), (630, 500), (816, 712)], fill="#46bd88")
 d.ellipse((560, 560, 960, 960), fill="#3d8bfd", outline="#1e2330", width=28)  # 배지
 d.rounded_rectangle((728, 650, 792, 800), 24, fill="white")
 d.polygon([(668, 764), (852, 764), (760, 872)], fill="white")
-img.save("icon.ico", sizes=[(n, n) for n in (16, 24, 32, 48, 64, 128, 256)])
-img.resize((256, 256), Image.LANCZOS).save("build/icon_preview.png")
+root = __import__("pathlib").Path(__file__).resolve().parent.parent
+(root / "build").mkdir(exist_ok=True)
+img.save(root / "icon.ico", sizes=[(n, n) for n in (16, 24, 32, 48, 64, 128, 256)])
+img.resize((256, 256), Image.LANCZOS).save(root / "build" / "icon_preview.png")

@@ -1177,7 +1177,7 @@ def dark_app():
     app.setStyle("Fusion")
     app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
     # exe 안에서는 아이콘이 임시 폴더(_MEIPASS)에 풀린다
-    app.setWindowIcon(QIcon(str(Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "icon.ico")))
+    app.setWindowIcon(QIcon(str(Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "icon.ico")))
     return app
 
 

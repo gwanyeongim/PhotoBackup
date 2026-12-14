@@ -72,13 +72,13 @@ build-installer.bat        :: dist\PhotoBackupSetup.exe
 
 ## Python 판
 
-처음 만든 버전(`photo.py`, PySide6)도 남아 있습니다. 기능은 Rust 판이 더 많습니다. 두 프로그램을 동시에 실행하지 마세요.
+처음 만든 버전(PySide6)은 [python/](python/) 폴더에 있습니다. 기능은 Rust 판이 더 많습니다. 두 프로그램을 동시에 실행하지 마세요.
 
 ```bat
 python -m venv .venv
 .venv\Scripts\pip install PySide6 Pillow pillow-heif imageio-ffmpeg pywin32 pyinstaller
-.venv\Scripts\python photo.py
-build.bat
+.venv\Scripts\python python\photo.py
+python\build.bat
 ```
 
 ## 라이선스
