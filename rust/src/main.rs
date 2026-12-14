@@ -25,21 +25,36 @@ const GAP: f32 = 10.0;
 
 enum Job {
     Open(PathBuf),
-    Refresh,
+    /// 폴더를 다시 검사하고 아이폰에 있는 사진을 확인한다 (빈 문자열 = 전체 기간)
+    Refresh(String),
     Import(String),
+    Fetch(Vec<PhoneFile>),
     Backup(Vec<i64>, bool),
     Assign(Vec<i64>, String),
     Rename(String, String),
-    FindDelete(Vec<i64>),
-    Delete(Vec<PhoneFile>),
+    /// (사진, PC 에서도 지울지)
+    FindDelete(Vec<i64>, bool),
+    /// (아이폰 파일, PC 에서도 지울 사진)
+    Delete(Vec<PhoneFile>, Vec<i64>),
 }
 
 enum Msg {
     Status(String, usize, usize),
     Data(PathBuf, Vec<Photo>),
     Info(String),
-    Confirm(Vec<PhoneFile>, usize),
+    Confirm(Confirm),
+    /// (확인한 기간, 아이폰의 파일)
+    OnPhone(String, Vec<PhoneFile>),
+    Gone(HashSet<String>),
     Done,
+}
+
+/// 삭제 확인창의 내용
+#[derive(Clone, Default)]
+struct Confirm {
+    files: Vec<PhoneFile>,
+    kept: usize,
+    pc: Vec<i64>,
 }
 
 // ───────────────────────── 작업 스레드 ─────────────────────────
@@ -95,6 +110,7 @@ impl Worker {
         self.status("아이폰 목록 읽는 중", 0, 0);
         let phone = Phone::open()?;
         let files = phone.files(month, &|n| self.status(format!("아이폰 목록 읽는 중 ({n}개)"), 0, 0))?;
+        self.send(Msg::OnPhone(month.to_string(), files.clone()));
         let lib = self.lib()?;
         let mut new = Vec::new();
         for f in files.into_iter().filter(|f| f.month == month && media::is_media(&f.name)) {
@@ -102,6 +118,18 @@ impl Worker {
                 new.push(f);
             }
         }
+        self.fetch(phone, new)
+    }
+
+    fn check_phone(&self, month: &str) -> Result<()> {
+        self.status("아이폰 확인 중", 0, 0);
+        let files = Phone::open()?.files(month, &|n| self.status(format!("아이폰 확인 중 ({n}개)"), 0, 0))?;
+        self.send(Msg::OnPhone(month.to_string(), files));
+        Ok(())
+    }
+
+    fn fetch(&self, phone: Phone, new: Vec<PhoneFile>) -> Result<()> {
+        let lib = self.lib()?;
         let cancelled = || self.cancel.load(Ordering::Relaxed);
         let (mut done, mut failed) = (0, Vec::new());
         // 실패한 파일은 맨 뒤에서 두 번 더 시도한다
@@ -156,7 +184,7 @@ impl Worker {
     }
 
     /// 고른 사진의 아이폰 파일 묶음. 묶음의 모든 사진/동영상이 PC 에 있어야 대상이 된다.
-    fn find_delete(&self, ids: &[i64]) -> Result<()> {
+    fn find_delete(&self, ids: &[i64], also_pc: bool) -> Result<()> {
         // PC 에서 지워진 파일이 DB 에 남아 있으면 아이폰 원본까지 지우게 되므로 먼저 다시 검사한다
         self.scan()?;
         let photos = self.lib()?.photos()?;
@@ -190,28 +218,49 @@ impl Worker {
                 kept += media.len();
             }
         }
-        self.send(Msg::Confirm(targets, kept));
+        let pc = if also_pc { ids.to_vec() } else { Vec::new() };
+        self.send(Msg::Confirm(Confirm { files: targets, kept, pc }));
         Ok(())
     }
 
-    fn delete(&self, targets: &[PhoneFile]) -> Result<()> {
-        self.status(format!("아이폰에서 {}개 삭제 중", targets.len()), 0, 0);
-        let phone = Phone::open()?;
-        let result = phone.delete(&targets.iter().map(|f| f.id.clone()).collect::<Vec<_>>());
-        let mut left = 0;
-        let months: HashSet<&String> = targets.iter().map(|f| &f.month).collect();
-        let mut now = HashSet::new();
-        for month in months {
-            now.extend(phone.files(month, &|_| {})?.into_iter().map(|f| (f.folder, f.name)));
+    fn delete(&self, targets: &[PhoneFile], pc: &[i64]) -> Result<()> {
+        let mut text = String::new();
+        // 아이폰에 남은 (소문자 이름, 크기). 남은 사진은 PC 에서도 지우지 않는다
+        let mut still = HashSet::new();
+        if !targets.is_empty() {
+            self.status(format!("아이폰에서 {}개 삭제 중", targets.len()), 0, 0);
+            let phone = Phone::open()?;
+            let result = phone.delete(&targets.iter().map(|f| f.id.clone()).collect::<Vec<_>>());
+            let months: HashSet<&String> = targets.iter().map(|f| &f.month).collect();
+            let mut now = HashSet::new();
+            for month in months {
+                for f in phone.files(month, &|_| {})? {
+                    still.insert((f.name.to_ascii_lowercase(), f.size));
+                    now.insert((f.folder, f.name));
+                }
+            }
+            let gone: HashSet<String> =
+                targets.iter().filter(|f| !now.contains(&(f.folder.clone(), f.name.clone()))).map(|f| f.id.clone()).collect();
+            let left = targets.len() - gone.len();
+            text = format!("아이폰에서 {}개 파일을 삭제했습니다.", gone.len());
+            if left > 0 {
+                text += &format!("\n{left}개는 남아 있습니다. {}", result.err().unwrap_or_default());
+            }
+            self.send(Msg::Gone(gone));
         }
-        for f in targets {
-            left += now.contains(&(f.folder.clone(), f.name.clone())) as usize;
+        if !pc.is_empty() {
+            let ids: Vec<i64> = self
+                .lib()?
+                .photos()?
+                .into_iter()
+                .filter(|p| pc.contains(&p.id) && !still.contains(&(p.orig.clone(), p.size)))
+                .map(|p| p.id)
+                .collect();
+            let count = self.lib()?.trash(&ids)?;
+            self.publish()?;
+            text += &format!("\nPC 파일 {count}개를 휴지통으로 보냈습니다.");
         }
-        let mut text = format!("아이폰에서 {}개 파일을 삭제했습니다.", targets.len() - left);
-        if left > 0 {
-            text += &format!("\n{left}개는 남아 있습니다. {}", result.err().unwrap_or_default());
-        }
-        self.send(Msg::Info(text));
+        self.send(Msg::Info(text.trim().to_string()));
         Ok(())
     }
 
@@ -224,16 +273,18 @@ impl Worker {
                 self.scan()?;
                 self.name_places()
             }
-            Job::Refresh => {
+            Job::Refresh(month) => {
                 self.scan()?;
-                self.name_places()
+                self.name_places()?;
+                self.check_phone(&month)
             }
+            Job::Fetch(files) => self.fetch(Phone::open()?, files),
             Job::Import(month) => self.import(&month),
             Job::Backup(ids, erase) => {
                 let (moved, same) = self.lib()?.backup(&ids)?;
                 self.publish()?;
                 if erase {
-                    self.find_delete(&ids)
+                    self.find_delete(&ids, false)
                 } else {
                     let extra = if same > 0 { format!("\n이미 백업된 같은 사진 {same}개는 건너뛰었습니다.") } else { String::new() };
                     self.send(Msg::Info(format!("{moved}개를 백업했습니다.{extra}")));
@@ -248,8 +299,8 @@ impl Worker {
                 self.lib()?.rename_place(&old, &new)?;
                 self.publish()
             }
-            Job::FindDelete(ids) => self.find_delete(&ids),
-            Job::Delete(targets) => self.delete(&targets),
+            Job::FindDelete(ids, also_pc) => self.find_delete(&ids, also_pc),
+            Job::Delete(targets, pc) => self.delete(&targets, &pc),
         }
     }
 
@@ -327,12 +378,21 @@ struct App {
     month: Option<u32>,
     place: Option<String>,
     selected: HashSet<i64>,
+    /// 아이폰에만 있는 파일 중 고른 것
+    wanted: HashSet<String>,
+    /// 마지막으로 아이폰을 확인한 기간과 그 파일. None 이면 확인 전
+    checked: Option<String>,
+    phone: Vec<PhoneFile>,
+    /// phone 의 (소문자 이름, 크기)
+    phone_keys: HashSet<(String, u64)>,
+    /// 0 전체, 1 폰+PC, 2 PC만, 3 폰만
+    side: u8,
     name: String,
     erase_after: bool,
     busy: usize,
     status: (String, usize, usize),
     info: Option<String>,
-    confirm: Option<(Vec<PhoneFile>, usize)>,
+    confirm: Option<Confirm>,
     rename: Option<(String, String)>,
 }
 
@@ -415,6 +475,11 @@ impl App {
             month: Some(now.month()),
             place: None,
             selected: HashSet::new(),
+            wanted: HashSet::new(),
+            checked: None,
+            phone: Vec::new(),
+            phone_keys: HashSet::new(),
+            side: 0,
             name: String::new(),
             erase_after: false,
             busy: 0,
@@ -447,6 +512,43 @@ impl App {
         (0..self.photos.len())
             .filter(|&i| self.in_period(&self.photos[i]))
             .filter(|&i| self.place.as_ref().is_none_or(|p| *p == self.photos[i].place))
+            .filter(|&i| match self.side {
+                0 => true,
+                1 => self.on_phone(&self.photos[i]) == Some(true),
+                2 => self.on_phone(&self.photos[i]) == Some(false),
+                _ => false,
+            })
+            .collect()
+    }
+
+    fn index_phone(&mut self) {
+        self.phone_keys = self.phone.iter().map(|f| (f.name.to_ascii_lowercase(), f.size)).collect();
+    }
+
+    /// 아이폰에도 있는가. 확인하지 않은 기간이면 None
+    fn on_phone(&self, p: &Photo) -> Option<bool> {
+        let checked = self.checked.as_ref()?;
+        if self.phone_keys.contains(&(p.orig.clone(), p.size)) {
+            return Some(true);
+        }
+        p.taken.starts_with(checked.as_str()).then_some(false)
+    }
+
+    /// 아이폰에만 있는 사진 (phone 의 위치)
+    fn phone_only(&self) -> Vec<usize> {
+        let month = self.month_key();
+        // 위치는 가져오기 전에는 알 수 없어 장소를 고르면 보이지 않는다
+        if self.place.is_some() || !matches!(self.side, 0 | 3) {
+            return Vec::new();
+        }
+        let on_pc: HashSet<(&str, u64)> = self.photos.iter().map(|p| (p.orig.as_str(), p.size)).collect();
+        (0..self.phone.len())
+            .filter(|&i| {
+                let f = &self.phone[i];
+                media::is_media(&f.name)
+                    && month.as_ref().is_none_or(|m| *m == f.month)
+                    && !on_pc.contains(&(f.name.to_ascii_lowercase().as_str(), f.size))
+            })
             .collect()
     }
 
@@ -458,6 +560,7 @@ impl App {
                     if root != self.root {
                         self.textures.clear();
                         self.selected.clear();
+                        self.wanted.clear();
                     }
                     self.root = root;
                     // 새 라이브러리의 id 와 섞이지 않게, 사라진 항목은 버린다
@@ -467,7 +570,18 @@ impl App {
                     self.photos = photos;
                 }
                 Msg::Info(t) => self.info = Some(t),
-                Msg::Confirm(files, kept) => self.confirm = Some((files, kept)),
+                Msg::Confirm(c) => self.confirm = Some(c),
+                Msg::OnPhone(month, files) => {
+                    self.checked = Some(month);
+                    self.phone = files;
+                    self.index_phone();
+                    self.wanted.clear();
+                }
+                Msg::Gone(ids) => {
+                    self.phone.retain(|f| !ids.contains(&f.id));
+                    self.wanted.retain(|id| !ids.contains(id));
+                    self.index_phone();
+                }
                 Msg::Done => self.busy = self.busy.saturating_sub(1),
             }
         }
@@ -498,8 +612,8 @@ impl App {
                         }
                     }
                 }
-                if ui.add_enabled(idle, egui::Button::new("새로고침")).clicked() {
-                    self.run(Job::Refresh);
+                if ui.add_enabled(idle, egui::Button::new("새로고침 · 폰 확인")).clicked() {
+                    self.run(Job::Refresh(self.month_key().unwrap_or_default()));
                 }
                 ui.label(RichText::new(format!("📁 {}", self.root.display())).weak());
             });
@@ -530,6 +644,7 @@ impl App {
                     self.month = Some(m);
                     self.place = None;
                     self.selected.clear();
+                    self.wanted.clear();
                     let key = format!("{}-{m:02}", self.year);
                     self.run(Job::Import(key));
                 }
@@ -537,6 +652,20 @@ impl App {
             if ui.add(egui::Button::selectable(self.month.is_none(), "전체 기간")).clicked() {
                 self.month = None;
                 self.selected.clear();
+                self.wanted.clear();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("보기");
+            for (side, text) in [(0, "전체"), (1, "폰 + PC"), (2, "PC에만"), (3, "폰에만")] {
+                if ui.selectable_label(self.side == side, text).clicked() {
+                    self.side = side;
+                    self.selected.clear();
+                    self.wanted.clear();
+                }
+            }
+            if self.checked.is_none() {
+                ui.label(RichText::new("월을 누르거나 '새로고침 · 폰 확인'을 누르면 아이폰과 비교합니다.").weak());
             }
         });
         ui.add_space(4.0);
@@ -599,34 +728,67 @@ impl App {
         let ids: Vec<i64> = self.selected.iter().copied().collect();
         let has = idle && !ids.is_empty();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{}개 선택", ids.len())).strong());
+            ui.label(RichText::new(format!("{}개 선택", ids.len() + self.wanted.len())).strong());
             if ui.button("전체 선택").clicked() {
                 let all: Vec<i64> = self.visible().into_iter().map(|i| self.photos[i].id).collect();
                 self.selected.extend(all);
+                let rest: Vec<String> = self.phone_only().into_iter().map(|i| self.phone[i].id.clone()).collect();
+                self.wanted.extend(rest);
             }
             if ui.button("해제").clicked() {
                 self.selected.clear();
+                self.wanted.clear();
             }
             ui.separator();
-            ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("장소(폴더) 이름").desired_width(180.0));
-            if ui.add_enabled(has && !self.name.trim().is_empty(), egui::Button::new("이 장소로 지정")).clicked() {
+            let places: std::collections::BTreeSet<String> =
+                self.photos.iter().map(|p| p.place.clone()).filter(|p| p != library::NOWHERE).collect();
+            // 새로 입력하거나 ⏶ 에서 기존 폴더를 고른 뒤 옮긴다
+            ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("폴더 이름 입력/선택").desired_width(220.0));
+            ui.menu_button("⏶", |ui| {
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    if places.is_empty() {
+                        ui.label("기존 폴더가 없습니다");
+                    }
+                    for place in &places {
+                        if ui.button(place).clicked() {
+                            self.name = place.clone();
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if ui.add_enabled(has && !self.name.trim().is_empty(), egui::Button::new("이 폴더로 옮기기")).clicked() {
                 self.run(Job::Assign(ids.clone(), self.name.trim().to_string()));
+                self.selected.clear();
             }
             let map = self.photos.iter().filter(|p| self.selected.contains(&p.id)).find_map(|p| p.gps);
             if ui.add_enabled(map.is_some(), egui::Button::new("지도")).clicked() {
                 let (lat, lon) = map.unwrap_or_default();
                 ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://www.google.com/maps?q={lat},{lon}")));
             }
+        });
+        ui.horizontal(|ui| {
+            if ui.add_enabled(idle && !self.wanted.is_empty(), accent_button("폰 → PC 가져오기", OK_GREEN)).clicked() {
+                let files = self.phone.iter().filter(|f| self.wanted.contains(&f.id)).cloned().collect();
+                self.run(Job::Fetch(files));
+                self.wanted.clear();
+            }
+            if ui.add_enabled(has, accent_button("선택한 사진 백업", ACCENT)).clicked() {
+                self.run(Job::Backup(ids.clone(), self.erase_after));
+                self.selected.clear();
+            }
+            ui.radio_value(&mut self.erase_after, false, "아이폰에 두기");
+            ui.radio_value(&mut self.erase_after, true, "백업 후 아이폰에서 삭제");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(has, accent_button("아이폰 + PC 삭제", DANGER)).clicked() {
+                    self.run(Job::FindDelete(ids.clone(), true));
+                }
+                if ui.add_enabled(has, accent_button("PC에서 삭제", DANGER)).clicked() {
+                    self.confirm = Some(Confirm { pc: ids.clone(), ..Default::default() });
+                }
                 if ui.add_enabled(has, accent_button("아이폰에서 삭제", DANGER)).clicked() {
-                    self.run(Job::FindDelete(ids.clone()));
+                    self.run(Job::FindDelete(ids.clone(), false));
                 }
-                if ui.add_enabled(has, accent_button("선택한 사진 백업", ACCENT)).clicked() {
-                    self.run(Job::Backup(ids.clone(), self.erase_after));
-                    self.selected.clear();
-                }
-                ui.radio_value(&mut self.erase_after, true, "백업 후 아이폰에서 삭제");
-                ui.radio_value(&mut self.erase_after, false, "아이폰에 두기");
             });
         });
         ui.label(RichText::new("사진을 누르면 선택, 오른쪽 클릭하면 원본 열기 · 지명 © OpenStreetMap").weak().small());
@@ -635,20 +797,25 @@ impl App {
 
     fn grid(&mut self, ui: &mut egui::Ui) {
         let visible = self.visible();
-        if visible.is_empty() {
+        let only = self.phone_only();
+        let count = visible.len() + only.len();
+        if count == 0 {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new("사진이 없습니다. 위에서 월을 누르면 아이폰에서 가져옵니다.").weak().size(16.0));
             });
             return;
         }
         let columns = (((ui.available_width() - 16.0 + GAP) / (TILE + GAP)) as usize).max(1);
-        let rows = visible.len().div_ceil(columns);
+        let rows = count.div_ceil(columns);
         ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, TILE, rows, |ui, range| {
             for row in range {
                 ui.horizontal(|ui| {
-                    for &i in visible.iter().skip(row * columns).take(columns) {
-                        self.tile(ui, i);
+                    for n in row * columns..count.min((row + 1) * columns) {
+                        match visible.get(n) {
+                            Some(&i) => self.tile(ui, i),
+                            None => self.phone_tile(ui, only[n - visible.len()]),
+                        }
                     }
                 });
             }
@@ -702,8 +869,16 @@ impl App {
         } else if p.duplicate {
             badge(corner, egui::Align2::RIGHT_BOTTOM, "✔ 이미 백업됨", WARN);
         }
+        let (mut text, fill) = match self.on_phone(p) {
+            Some(true) => ("폰+PC".to_string(), ACCENT),
+            Some(false) => ("PC에만".to_string(), Color32::from_rgb(110, 90, 190)),
+            None => (String::new(), Color32::from_black_alpha(160)),
+        };
         if media::is_video(&p.path) {
-            badge(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP, "▶ 동영상", Color32::from_black_alpha(160));
+            text = format!("▶ {text}");
+        }
+        if !text.is_empty() {
+            badge(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP, &text, fill);
         }
         if response.clicked() {
             // 원본과 편집본은 아이폰에서 한 장이므로 함께 켜고 끈다
@@ -721,6 +896,23 @@ impl App {
             let _ = std::process::Command::new("explorer").arg(media::windows_path(&self.root.join(&p.path))).spawn();
         }
         response.on_hover_text(format!("{}\n{}", p.place, p.path));
+    }
+
+    /// 아직 PC 에 없는 사진. ponytail: 아이폰 썸네일은 읽지 않고 이름만 보여 준다.
+    fn phone_tile(&mut self, ui: &mut egui::Ui, index: usize) {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(TILE, TILE), egui::Sense::click());
+        let f = &self.phone[index];
+        let selected = self.wanted.contains(&f.id);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 12, Color32::from_rgb(52, 44, 34));
+        let border = if selected { egui::Stroke::new(3.0, ACCENT) } else { egui::Stroke::new(1.0, WARN) };
+        painter.rect_stroke(rect, 12, border, egui::StrokeKind::Inside);
+        let check = if selected { "✔ 선택" } else { "" };
+        let text = format!("폰에만\n\n{}\n{:.1} MB\n{}\n{check}", f.name, f.size as f64 / 1e6, f.month);
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(14.0), Color32::WHITE);
+        if response.clicked() && !self.wanted.remove(&f.id) {
+            self.wanted.insert(f.id.clone());
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -748,23 +940,29 @@ impl App {
                 self.rename = Some((old, new));
             }
         } else if self.confirm.is_some() && self.busy == 0 {
-            let (files, kept) = self.confirm.as_ref().map(|(f, k)| (f.clone(), *k)).unwrap_or_default();
-            // 지워질 아이폰 파일에 해당하는 사진을 보여 준다
+            let Confirm { files, kept, pc } = self.confirm.clone().unwrap_or_default();
+            // 지워질 사진을 보여 준다
             let names: HashSet<(String, u64)> = files.iter().map(|f| (f.name.to_ascii_lowercase(), f.size)).collect();
+            let (title, message) = match (files.is_empty(), pc.is_empty()) {
+                (false, true) => ("아이폰에서 삭제", "아이폰에서 지웁니다. PC의 파일은 그대로 남습니다."),
+                (true, false) => ("PC에서 삭제", "PC에서 휴지통으로 보냅니다. 아이폰은 그대로입니다."),
+                _ => ("아이폰 + PC 삭제", "아이폰에서 지우고, PC 파일은 휴지통으로 보냅니다."),
+            };
             let mut seen = HashSet::new();
             let shown: Vec<(i64, PathBuf)> = self
                 .photos
                 .iter()
-                .filter(|p| names.contains(&(p.orig.clone(), p.size)) && seen.insert((p.orig.clone(), p.size)))
+                .filter(|p| pc.contains(&p.id) || (pc.is_empty() && names.contains(&(p.orig.clone(), p.size)) && seen.insert((p.orig.clone(), p.size))))
                 .map(|p| (p.id, self.root.join(&p.path)))
                 .collect();
             egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
                 ui.set_width(520.0);
-                ui.heading("아이폰에서 삭제");
-                if files.is_empty() {
+                ui.heading(title);
+                let nothing = files.is_empty() && pc.is_empty();
+                if nothing {
                     ui.label("삭제할 파일이 없습니다.");
                 } else {
-                    ui.label(format!("아래 사진 {}개를 아이폰에서 지웁니다. PC의 파일은 그대로 남습니다.", shown.len()));
+                    ui.label(format!("사진 {}개를 {message}", shown.len()));
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for (id, path) in &shown {
@@ -779,15 +977,17 @@ impl App {
                             }
                         });
                     });
-                    ui.label(RichText::new(format!("아이폰 파일 {}개(편집본, 편집정보 포함) · 되돌릴 수 없습니다.", files.len())).weak());
+                    if !files.is_empty() {
+                        ui.label(RichText::new(format!("아이폰 파일 {}개(편집본, 편집정보 포함) · 아이폰 삭제는 되돌릴 수 없습니다.", files.len())).weak());
+                    }
                 }
                 if kept > 0 {
                     ui.label(format!("일부가 PC에 없는 사진의 파일 {kept}개는 남깁니다."));
                 }
                 ui.horizontal(|ui| {
-                    if !files.is_empty() && ui.add(accent_button("삭제", DANGER)).clicked() {
-                        if let Some((targets, _)) = self.confirm.take() {
-                            self.run(Job::Delete(targets));
+                    if !nothing && ui.add(accent_button("삭제", DANGER)).clicked() {
+                        if let Some(c) = self.confirm.take() {
+                            self.run(Job::Delete(c.files, c.pc));
                             self.selected.clear();
                         }
                     }

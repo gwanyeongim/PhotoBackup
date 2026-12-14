@@ -319,6 +319,35 @@ impl Library {
         Ok((moved, same))
     }
 
+    /// 고른 사진의 PC 파일을 휴지통으로 보낸다. 보낸 수를 돌려준다.
+    pub fn trash(&self, ids: &[i64]) -> Result<usize> {
+        use windows::Win32::UI::Shell::*;
+        let mut from: Vec<u16> = Vec::new();
+        let mut count = 0;
+        for photo in self.photos()?.into_iter().filter(|p| ids.contains(&p.id)) {
+            from.extend(media::windows_path(&self.root.join(&photo.path)).encode_utf16());
+            from.push(0);
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        from.push(0); // 목록의 끝
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: windows::core::PCWSTR(from.as_ptr()),
+            // 휴지통이 없는 드라이브면 영구 삭제 전에 Windows 가 묻는다
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING).0 as u16,
+            ..Default::default()
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        self.scan(&|_, _| {})?;
+        if code != 0 {
+            return Err(format!("파일 삭제 실패 (0x{code:X})"));
+        }
+        Ok(count)
+    }
+
     fn valid_name(name: &str) -> Result<String> {
         let name = safe_name(name);
         if name.is_empty() || name == INBOX || name == NOWHERE || name.starts_with('.') {
@@ -438,6 +467,10 @@ mod tests {
         assert!(!same_shot(&shot("img_5.jpg", "t"), &shot("img_5.jpg", "u")));
         assert!(lib.has("202605_a", "IMG_1.MOV", photos.iter().find(|p| p.backed).unwrap().size).unwrap());
         assert_eq!(lib.backup(&photos.iter().map(|p| p.id).collect::<Vec<_>>()).unwrap(), (1, 1));
+        let last = lib.photos().unwrap().remove(0);
+        assert_eq!(lib.trash(&[last.id]).unwrap(), 1);
+        assert!(!root.join(&last.path).exists());
+        assert!(lib.photos().unwrap().iter().all(|p| p.id != last.id));
         drop(lib);
         let _ = std::fs::remove_dir_all(&root);
     }

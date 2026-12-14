@@ -124,7 +124,12 @@ impl Phone {
 
     /// 월(YYYY-MM) 앞뒤 한 달 폴더의 모든 파일(.AAE 포함). PhoneFile.month 는 파일 날짜의 월.
     pub fn files(&self, month: &str, progress: &dyn Fn(usize)) -> Result<Vec<PhoneFile>> {
-        let (lo, hi) = (shift_month(month, -1), shift_month(month, 1));
+        // 빈 문자열이면 전체 기간
+        let (lo, hi) = if month.is_empty() {
+            (String::new(), "9999-99".to_string())
+        } else {
+            (shift_month(month, -1), shift_month(month, 1))
+        };
         let mut out = Vec::new();
         let storage = self.children("DEVICE")?.into_iter().next().ok_or("아이폰 저장소가 보이지 않습니다. 잠금을 해제하세요.")?;
         for folder_id in self.children(&storage)? {
