@@ -80,3 +80,7 @@ python -m venv .venv
 .venv\Scripts\python photo.py
 build.bat
 ```
+
+## 라이선스
+
+[MIT](LICENSE)
